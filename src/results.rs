@@ -110,15 +110,16 @@ impl BenchmarkResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RoundSample {
-    /// Pre-round resource check: true = clean, false = flagged, None = disabled
-    /// or absent in historical evidence. This does not monitor the timed body.
+    /// Resource check covering pre-round, any mid-round sampler ticks, and a
+    /// closing post-group observation on the final round: true = clean,
+    /// false = flagged, None = disabled, timed out, or absent in historical evidence.
     #[serde(default)]
     pub gate_clean: Option<bool>,
-    /// Age of the background observation used for the pre-round check.
+    /// Age of the background observation used for the gate check.
     /// None means no fresh background observation; not continuous quietness proof.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_observation_age_ns: Option<u64>,
-    /// Diagnostic values and admission reason for the cached pre-round observation.
+    /// Diagnostic values and admission reason for the pre-, mid-, or post-round observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_observation: Option<String>,
     /// Actual iteration count shared by all benchmarks in this round.
