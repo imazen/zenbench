@@ -802,6 +802,8 @@ fn run_comparison_group(
 
         measurement_time += round_start.elapsed();
         verify();
+        // Catch any interloper observed by the background sampler while this round ran.
+        gate.check_round_mid(&mut retained);
         retained_samples.push(retained);
         completed_rounds += 1;
 
@@ -924,6 +926,10 @@ fn run_comparison_group(
             }
         }
     }
+
+    // Closing post-group boundary observation: catch interlopers that started
+    // during the final round before the sampler's next ~200ms tick landed.
+    gate.check_post_group(Instant::now(), retained_samples.last_mut());
 
     // Phase 3: Compute paired statistics
     let mut analyses = Vec::new();
