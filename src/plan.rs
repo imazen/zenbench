@@ -319,7 +319,10 @@ pub(crate) fn should_auto_smoke(
     if is_subprocess || !has_cargo_env {
         return false;
     }
-    if args.iter().any(|arg| arg == "--bench" || arg == "--smoke") {
+    if args
+        .iter()
+        .any(|arg| arg == "--bench" || arg == "--smoke" || arg == "--once")
+    {
         return false;
     }
     if !current_exe.is_some_and(is_cargo_bench_artifact) {
@@ -356,18 +359,38 @@ pub(crate) fn enter_bench_harness(args: &[String]) -> bool {
     auto
 }
 
-pub(crate) fn smoke_requested() -> bool {
-    std::env::args_os().any(|arg| arg == "--smoke") || AUTO_SMOKE.load(Ordering::Relaxed)
+/// A short run, where `Some(true)` requests `--once` JSON observations and
+/// `Some(false)` requests smoke-test execution (`--smoke` or `cargo test` auto-smoke).
+pub(crate) fn short_run() -> Option<bool> {
+    if let Some(once) = std::env::args_os().find_map(|arg| {
+        if arg == "--smoke" {
+            Some(false)
+        } else if arg == "--once" {
+            Some(true)
+        } else {
+            None
+        }
+    }) {
+        return Some(once);
+    }
+    AUTO_SMOKE.load(Ordering::Relaxed).then_some(false)
 }
 
 pub(crate) fn validate_harness_args(args: &[String]) -> Result<(), String> {
     let args = normalize_harness_args(args)?;
-    if args.iter().any(|arg| arg == "--smoke")
-        && args.iter().any(|arg| {
-            !matches!(arg.as_str(), "--smoke" | "--bench") && !arg.starts_with("--group=")
-        })
-    {
-        return Err("--smoke only accepts --group filtering".into());
+    let mut short = args
+        .iter()
+        .filter(|a| matches!(a.as_str(), "--smoke" | "--once"));
+    if let Some(option) = short.next() {
+        if short.next().is_some() {
+            return Err("choose one of --smoke and --once".into());
+        }
+        if args
+            .iter()
+            .any(|arg| arg != option && arg != "--bench" && !arg.starts_with("--group="))
+        {
+            return Err(format!("{option} only accepts --group filtering"));
+        }
     }
     let mut seen = std::collections::HashSet::new();
     for arg in &args {
@@ -377,6 +400,7 @@ pub(crate) fn validate_harness_args(args: &[String]) -> Result<(), String> {
             "--update-on-pass",
             "--dry-run",
             "--smoke",
+            "--once",
         ]
         .contains(&arg.as_str())
         {
