@@ -90,14 +90,14 @@ impl Engine {
 
     /// Run all benchmarks and return results.
     pub fn run(mut self) -> SuiteResult {
-        crate::report::startup_guidance();
-        if let Some(filter) = crate::plan::harness_args()
-            .iter()
-            .find_map(|arg| arg.strip_prefix("--group=").map(String::from))
-        {
-            self.suite.set_group_filter(filter);
-        }
         if crate::plan::smoke_requested() {
+            if let Some(filter) = crate::plan::harness_args()
+                .iter()
+                .find_map(|arg| arg.strip_prefix("--group=").map(String::from))
+            {
+                self.suite.set_group_filter(filter);
+            }
+            let list_only = std::env::args_os().any(|arg| arg == "--list");
             for group in self.suite.groups.iter_mut().filter(|group| {
                 self.suite
                     .group_filter
@@ -105,11 +105,22 @@ impl Engine {
                     .is_none_or(|filter| group.name.contains(filter))
             }) {
                 for bench in &mut group.benchmarks {
-                    bench.func.call(&mut Bencher::new(1));
-                    println!("Testing {:?}/{:?} ... ok", group.name, bench.name);
+                    if list_only {
+                        println!("{}/{}: benchmark", group.name, bench.name);
+                    } else {
+                        bench.func.call(&mut Bencher::new(1));
+                        println!("Testing {:?}/{:?} ... ok", group.name, bench.name);
+                    }
                 }
             }
             return SuiteResult::default();
+        }
+        crate::report::startup_guidance();
+        if let Some(filter) = crate::plan::harness_args()
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--group=").map(String::from))
+        {
+            self.suite.set_group_filter(filter);
         }
         let plan = self.suite.plan.clone().resolve().unwrap_or_else(|e| {
             eprintln!("[zenbench] invalid benchmark plan: {e}; use --help or zenbench guide");

@@ -720,6 +720,9 @@ pub fn run_and_save<F: FnOnce(&mut Suite)>(f: F) -> SuiteResult {
 /// Exposed so both `main!` arms can share one implementation.
 #[doc(hidden)]
 pub fn parse_pass_args() -> Option<(usize, Aggregation)> {
+    if plan::smoke_requested() {
+        return None;
+    }
     let mut found: Option<(usize, Aggregation, &'static str)> = None;
     // Prefix → policy → canonical flag name.
     let flags: &[(&str, Aggregation, &str)] = &[
@@ -763,6 +766,9 @@ pub fn parse_process_args() -> Option<(usize, Aggregation)> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print!("{}", include_str!("bench-help.txt"));
         std::process::exit(0);
+    }
+    if plan::enter_bench_harness(&args) {
+        return None;
     }
     report::startup_guidance();
     plan::validate_harness_args(&args).unwrap_or_else(|e| {

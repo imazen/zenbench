@@ -289,8 +289,12 @@ impl<'a> BenchmarkGroup<'a> {
                 .find_map(|arg| arg.strip_prefix("--group="))
                 .is_none_or(|filter| self.name.contains(filter));
             if matches {
-                f(&mut Bencher(&mut crate::bench::Bencher::new(1)));
-                println!("Testing {:?}/{name:?} ... ok", self.name);
+                if std::env::args_os().any(|arg| arg == "--list") {
+                    println!("{}/{name}: benchmark", self.name);
+                } else {
+                    f(&mut Bencher(&mut crate::bench::Bencher::new(1)));
+                    println!("Testing {:?}/{name:?} ... ok", self.name);
+                }
             }
             return self;
         }
