@@ -2,6 +2,7 @@
 mod accounting;
 mod analysis;
 pub(crate) use accounting::enter as enter_cpu_scope;
+pub(crate) use accounting::maybe_reexec_delegated;
 mod fit;
 mod interval;
 use analysis::{exit_code, summarize};

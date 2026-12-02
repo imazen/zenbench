@@ -560,6 +560,11 @@ fn main() {
             accounting_cgroup,
             wait,
         } => {
+            if let Some(code) =
+                support::pair::maybe_reexec_delegated(&mode, accounting_cgroup.as_deref())
+            {
+                std::process::exit(code);
+            }
             let result = support::pair::run(support::pair::Options {
                 plan: &plan,
                 mode: &mode,

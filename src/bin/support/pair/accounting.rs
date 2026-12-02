@@ -4,6 +4,44 @@ use std::time::{Duration, Instant};
 
 pub(super) const METHOD: &str = "linux-cgroup-v2-cpu-stat";
 
+#[cfg(target_os = "linux")]
+const REEXEC_ENV: &str = "ZENBENCH_ACCOUNTING_REEXEC";
+
+/// If `--accounting-cgroup` (`auto`) was requested in a non-delegated Linux
+/// cgroup, re-exec once inside `systemd-run --user --scope -p Delegate=yes` so
+/// callers do not have to wrap every `zenbench pair` command by hand.
+///
+/// Returns `Some(exit_code)` if re-exec ran, or `None` to continue in-process.
+pub(crate) fn maybe_reexec_delegated(mode: &str, path: Option<&Path>) -> Option<i32> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (mode, path);
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if mode != "confirm"
+            || path != Some(Path::new("auto"))
+            || std::env::var_os(REEXEC_ENV).is_some()
+        {
+            return None;
+        }
+        if validate_parent(Path::new("auto")).is_ok() {
+            return None;
+        }
+        let exe = std::env::current_exe().ok()?;
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let status = std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "-p", "Delegate=yes", "--quiet"])
+            .arg(&exe)
+            .args(&args)
+            .env(REEXEC_ENV, "1")
+            .status()
+            .ok()?;
+        Some(status.code().unwrap_or(1))
+    }
+}
+
 pub(super) fn validate_parent(path: &Path) -> Result<PathBuf, String> {
     #[cfg(not(target_os = "linux"))]
     {

@@ -10,15 +10,20 @@
 
 ### Added
 
-- Use `--smoke` to exercise a bench target with one iteration and skip measurement setup.
+- Add `GateConfig::informative()` (observe-and-warn with `max_wait = Duration::ZERO`, no blocking on rival benchmarks or busy host) and surface `noisy_rounds`, `unreliable=true`, and `gate=unobserved` across `--format=llm`, markdown, and terminal footers.
+- Use `--smoke` to exercise a bench target with one iteration and skip measurement setup; `cargo test --all-targets` / `cargo test --benches` now auto-enters smoke mode when invoking `harness = false` bench targets without `--bench` (including `--list` and standard libtest flags) so tests pass on asymmetric CPUs.
 - Register an output witness with `BenchGroup::bench_with_witness` and use
   `--once` to report one-iteration timing and witness JSON.
 - Use `zenbench data pair-fit` for descriptive intercept/slope analysis of a retained numeric case grid.
 - Set `ZENBENCH_GATE_DIAGNOSTICS=1` to retain bounded process evidence for rejected native benchmark rounds.
-- Linux external Confirm can account for reaped descendants with a delegated cgroup v2 parent and `--accounting-cgroup`. The saved packet identifies the accounting method.
+- Linux external Confirm can account for reaped descendants with a delegated cgroup v2 parent and `--accounting-cgroup`, automatically re-execing via `systemd-run --user --scope -p Delegate=yes` when the current cgroup is not yet delegated. The saved packet identifies the accounting method.
 - Scoped Confirm discovers the current delegated cgroup without a path, reports rejected admission windows, and uses longer CPU counter windows on small hosts.
+- Add starvation-free FIFO shared/exclusive cooperative admission so `zenbench nice` background builds run concurrently with each other while yielding FIFO to exclusive benchmarks.
 
 ### Fixed
+
+- Catch transient mid-round interlopers and post-final-round interlopers in `ResourceGate`, reuse one background `Monitor` across groups with lazy fallback `SystemMonitor` and minimal cross-platform `sysinfo` refresh specifics (`~0.7 s` flat suite overhead).
+- Cache own process `start_time` outside `coordination::Reservation`'s `queue.lock` and lengthen `Drop` cleanup timeout so concurrent test threads never time out and leave orphaned admission tickets behind.
 
 - Upgrade Wasmtime and WASI together to 50.0.x. The optional `wasm` feature requires Rust 1.97.
 - Default CPU placement allows measurements on asymmetric or unknown topology when uniform placement cannot be verified. It warns and records `UNVERIFIED_AUTO` in result rows. Explicit class and CPU-set requests and confirmation verdicts still require verification.

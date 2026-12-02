@@ -256,8 +256,10 @@ supervisor. Each invocation gets a fresh child cgroup. Zenbench moves the
 launcher into it before executing the program. The workload must keep all of
 its processes inside that scope and join them before exiting.
 
-With a systemd user manager that supports delegation, start the supervisor
-inside a delegated scope:
+With a systemd user manager that supports delegation, plain
+`zenbench pair plan.json --mode=confirm --accounting-cgroup` automatically
+re-execs inside `systemd-run --user --scope -p Delegate=yes` when the current
+cgroup is not yet writable. You can also wrap explicitly:
 
 ```sh
 systemd-run --user --scope -p Delegate=yes \
@@ -266,6 +268,9 @@ systemd-run --user --scope -p Delegate=yes \
 
 Add `--dry-run` to check the setup and preview invocations. Use
 `--accounting-cgroup=PATH` if the delegated parent uses a nonstandard mount.
+(Platform scope: currently Linux cgroup v2; Windows Job Object accounting via
+`JobObjectBasicAndIoAccountingInformation` is a separate follow-up, and macOS
+stays conservatively fail-closed for short-lived descendant trees.)
 
 This mode compares the aggregate host CPU counters with the invocation
 cgroup's cumulative `cpu.stat usage_usec`. CPU from short-lived descendants
