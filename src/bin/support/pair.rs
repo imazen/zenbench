@@ -584,6 +584,8 @@ fn invoke(
                     Ok(())
                 },
                 lifecycle: Some(&mut lifecycle),
+                #[cfg(windows)]
+                job: cpu_scope.map(accounting::Scope::windows_job),
             },
         );
         event.wall_seconds = began.elapsed().as_secs_f64();
@@ -724,7 +726,7 @@ fn finish_resource_observations(
                     .exit_observed
                     .is_some_and(|exit| sampled_at >= exit)
             {
-                if sample["cpu_accounting"] == accounting::METHOD {
+                if accounting::is_scoped_method(&sample["cpu_accounting"]) {
                     // The scope still owns its cumulative CPU after reaping.
                     sample["phase"] = json!("scoped_exit");
                 } else {
@@ -1259,7 +1261,7 @@ fn validate_packet(packet: &Packet) -> Result<(), String> {
     {
         return Err("invalid retained confirmation contract".into());
     }
-    let scoped = packet.context["resource_accounting"] == accounting::METHOD;
+    let scoped = accounting::is_scoped_method(&packet.context["resource_accounting"]);
     if (scoped && packet.mode != "confirm")
         || (!scoped && !packet.context["resource_accounting"].is_null())
         || (!scoped

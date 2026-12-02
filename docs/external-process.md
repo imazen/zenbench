@@ -247,44 +247,53 @@ platform queries have explicit reasons. Children inherit priority and must not
 change it during timing. QoS is not certified. Zenbench does not elevate itself,
 renice unrelated work or assume that nice values identify a CPU class.
 
-### Linux accounting for short-lived descendants
+### Scoped accounting for short-lived descendants (Linux & Windows)
 
 For workloads that start and reap CPU-intensive subprocesses, such as a
-build, run `pair --mode=confirm --accounting-cgroup` from a writable,
-delegated cgroup v2 parent. The parent must contain the zenbench
-supervisor. Each invocation gets a fresh child cgroup. Zenbench moves the
-launcher into it before executing the program. The workload must keep all of
-its processes inside that scope and join them before exiting.
+build, run `pair --mode=confirm --accounting-scope` (also accepted as
+`--accounting-cgroup`):
 
-With a systemd user manager that supports delegation, plain
-`zenbench pair plan.json --mode=confirm --accounting-cgroup` automatically
-re-execs inside `systemd-run --user --scope -p Delegate=yes` when the current
-cgroup is not yet writable. You can also wrap explicitly:
+- **Linux (cgroup v2, `linux-cgroup-v2-cpu-stat`):** Runs inside a writable,
+  delegated cgroup v2 parent containing the zenbench supervisor. Each invocation
+  gets a fresh child cgroup, and zenbench moves the launcher into it before
+  executing the program. With a systemd user manager that supports delegation,
+  plain `zenbench pair plan.json --mode=confirm --accounting-scope`
+  automatically re-execs inside `systemd-run --user --scope -p Delegate=yes`
+  when the current cgroup is not yet writable. You can also wrap explicitly:
 
 ```sh
 systemd-run --user --scope -p Delegate=yes \
   zenbench pair plan.json --mode=confirm --accounting-cgroup
 ```
 
-Add `--dry-run` to check the setup and preview invocations. Use
-`--accounting-cgroup=PATH` if the delegated parent uses a nonstandard mount.
-(Platform scope: currently Linux cgroup v2; Windows Job Object accounting via
-`JobObjectBasicAndIoAccountingInformation` is a separate follow-up, and macOS
-stays conservatively fail-closed for short-lived descendant trees.)
+  Use `--accounting-cgroup=PATH` if the delegated parent uses a nonstandard mount.
 
-This mode compares the aggregate host CPU counters with the invocation
-cgroup's cumulative `cpu.stat usage_usec`. CPU from short-lived descendants
-remains charged to the cgroup after exit. Reads before and after the host
-counter limit subtraction to recorded work within the sample window. Missing,
-reset or inconsistent counters invalidate the observation. Heavy foreign
-process, RAM and temperature checks still apply. Each window retains the CPU
-accounting method and the lower bound on owned CPU it used. The scoped path
-checks CPU load through the leader's exit because its counters stay available.
-The terminal report counts rejected windows and shows how many involved
-heavy processes, high CPU load, or missing CPU data. These counts can overlap.
-The sampler waits for a longer CPU counter interval on small hosts so that
-counter rounding alone leaves room under the 5% load limit. Each invocation
-needs to stay alive long enough for at least one sampled work window.
+- **Windows (Job Object, `windows-job-object-accounting`):** Requires zero
+  setup. Each invocation runs inside a fresh native Windows Job Object attached
+  before the child process resumes, and queries cumulative user + kernel CPU
+  time across living and exited descendants via
+  `JobObjectBasicAndIoAccountingInformation`.
+
+- **macOS:** Currently stays conservatively fail-closed for short-lived
+  descendant trees (no native hierarchical descendant CPU accounting scope).
+
+Add `--dry-run` to check the setup and preview invocations. The workload must
+keep all of its processes inside its scope and join them before exiting.
+
+This mode compares aggregate host CPU with the scope's cumulative CPU time
+(Linux `cpu.stat usage_usec` or Windows Job `TotalUserTime + TotalKernelTime`).
+CPU from short-lived descendants remains charged to the scope after exit. Reads
+before and after the host counter limit subtraction to recorded work strictly
+within the sample window. Missing, reset or inconsistent counters invalidate
+the observation. Heavy foreign process, RAM and temperature checks still apply.
+Each window retains the CPU accounting method and the lower bound on owned CPU
+it used. The scoped path checks CPU load through the leader's exit because its
+counters stay available. The terminal report counts rejected windows and shows
+how many involved heavy processes, high CPU load, or missing CPU data. These
+counts can overlap. On Linux, the sampler waits for a longer CPU counter
+interval on small hosts so that counter rounding alone leaves room under the 5%
+load limit. Each invocation needs to stay alive long enough for at least one
+sampled work window.
 See the [Linux kernel's cgroup v2 CPU accounting documentation](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files).
 
 Native Linux controls exercised the quiet and competing-process cases.

@@ -16,7 +16,7 @@
   `--once` to report one-iteration timing and witness JSON.
 - Use `zenbench data pair-fit` for descriptive intercept/slope analysis of a retained numeric case grid.
 - Set `ZENBENCH_GATE_DIAGNOSTICS=1` to retain bounded process evidence for rejected native benchmark rounds.
-- Linux external Confirm can account for reaped descendants with a delegated cgroup v2 parent and `--accounting-cgroup`, automatically re-execing via `systemd-run --user --scope -p Delegate=yes` when the current cgroup is not yet delegated. The saved packet identifies the accounting method.
+- Scoped external Confirm (`--accounting-scope` / `--accounting-cgroup`) accounts for reaped descendants on both Linux (cgroup v2, automatically re-execing via `systemd-run --user --scope -p Delegate=yes` when the current cgroup is not yet delegated) and Windows (native Job Object `JobObjectBasicAndIoAccountingInformation` with zero setup). Saved packets record the accounting method (`linux-cgroup-v2-cpu-stat` or `windows-job-object-accounting`).
 - Scoped Confirm discovers the current delegated cgroup without a path, reports rejected admission windows, and uses longer CPU counter windows on small hosts.
 - Add starvation-free FIFO shared/exclusive cooperative admission so `zenbench nice` background builds run concurrently with each other while yielding FIFO to exclusive benchmarks.
 

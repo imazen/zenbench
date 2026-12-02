@@ -55,9 +55,10 @@ pub(super) fn summarize(packet: &Packet) -> Vec<Value> {
                         || !i.observations.iter().any(|o| o["phase"] == "during")
                         || i.observations.iter().any(|o| {
                             if matches!(o["phase"].as_str(), Some("during" | "scoped_exit"))
-                                && packet.context["resource_accounting"]
-                                    == super::accounting::METHOD
-                                && (o["cpu_accounting"] != super::accounting::METHOD
+                                && super::accounting::is_scoped_method(
+                                    &packet.context["resource_accounting"],
+                                )
+                                && (o["cpu_accounting"] != packet.context["resource_accounting"]
                                     || !o["owned_cpu_lower_bound_usec"].is_u64())
                             {
                                 return true;
