@@ -1,4 +1,5 @@
 use crate::platform::{SystemMonitor, SystemState};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Configuration for resource gating.
@@ -155,12 +156,14 @@ impl std::fmt::Display for GateReason {
 /// The resource gate: checks system state and waits for favorable conditions.
 pub struct ResourceGate {
     config: GateConfig,
-    monitor: SystemMonitor,
+    /// Fallback synchronous monitor, initialized lazily only when a caller uses
+    /// `check()`/`wait_for_clear()`/`brief_wait()` without a background `Monitor`.
+    monitor: Mutex<Option<SystemMonitor>>,
     total_waits: usize,
     total_wait_time: Duration,
     observed_rounds: usize,
     rival_detected: bool,
-    background: Option<crate::monitor::Monitor>,
+    background: Option<Arc<crate::monitor::Monitor>>,
     last_observation_seq: Option<u64>,
     observation_age_ns: Option<u64>,
     last_observation: Option<String>,
@@ -172,7 +175,7 @@ pub struct ResourceGate {
 impl ResourceGate {
     pub fn new(config: GateConfig) -> Self {
         Self {
-            monitor: SystemMonitor::new(),
+            monitor: Mutex::new(None),
             config,
             total_waits: 0,
             total_wait_time: Duration::ZERO,
@@ -188,19 +191,42 @@ impl ResourceGate {
         }
     }
 
+    fn with_sync_monitor<R>(&self, f: impl FnOnce(&SystemMonitor) -> R) -> R {
+        let mut guard = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        let monitor = guard.get_or_insert_with(SystemMonitor::new);
+        f(monitor)
+    }
+
     #[cfg(test)]
     pub(crate) fn with_synthetic_background(config: GateConfig, initial: SystemState) -> Self {
         let mut gate = Self::new(config);
-        gate.background = Some(crate::monitor::Monitor::synthetic(initial));
+        gate.background = Some(Arc::new(crate::monitor::Monitor::synthetic(initial)));
         gate
     }
 
-    pub(crate) fn start_monitoring(&mut self, observer_cpus: Option<Vec<usize>>) {
-        if self.config.enabled && self.background.is_none() {
-            let start = Instant::now();
-            self.background = Some(crate::monitor::Monitor::start(observer_cpus));
-            self.total_wait_time += start.elapsed();
+    pub(crate) fn start_or_reuse_monitoring(
+        &mut self,
+        observer_cpus: Option<Vec<usize>>,
+        shared: &mut Option<(Option<Vec<usize>>, Arc<crate::monitor::Monitor>)>,
+    ) {
+        if !self.config.enabled || self.background.is_some() {
+            return;
         }
+        if let Some((mask, monitor)) = shared.as_ref() {
+            if *mask == observer_cpus {
+                self.last_observation_seq = monitor.latest_with_seq().map(|(obs, _)| obs.seq);
+                self.background = Some(Arc::clone(monitor));
+                return;
+            }
+        }
+        // Release any prior monitor with a different observer mask before spawning a new one.
+        *shared = None;
+        let start = Instant::now();
+        let monitor = Arc::new(crate::monitor::Monitor::start(observer_cpus.clone()));
+        self.total_wait_time += start.elapsed();
+        self.last_observation_seq = monitor.latest_with_seq().map(|(obs, _)| obs.seq);
+        self.background = Some(Arc::clone(&monitor));
+        *shared = Some((observer_cpus, monitor));
     }
 
     /// The resource sampler's reported effective mask after startup, when
@@ -232,7 +258,7 @@ impl ResourceGate {
             return None;
         }
 
-        let state = self.monitor.snapshot();
+        let state = self.with_sync_monitor(SystemMonitor::snapshot);
         self.check_state(&state)
     }
 
@@ -285,7 +311,7 @@ impl ResourceGate {
         let start = Instant::now();
         let mut last_status = Instant::now() - Duration::from_secs(10); // force first update
         loop {
-            let state = self.monitor.snapshot();
+            let state = self.with_sync_monitor(SystemMonitor::snapshot);
             match self.check_state(&state) {
                 None => {
                     crate::report::clear_status();
@@ -341,10 +367,14 @@ impl ResourceGate {
         let mut warned = false;
 
         loop {
-            // Use a fresh System scan for process detection (the monitor
-            // may not refresh process command lines in its snapshot).
+            // Use a fresh minimal process scan (names + argv[0] only, no tasks
+            // or environ/exe/cwd/disk/cpu overhead).
             let mut sys = sysinfo::System::new();
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            sys.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+            );
 
             // Exclude our entire ancestor chain (cargo, the shell, CI
             // runners, wrappers like run-heavy). `cargo bench --bench
@@ -447,9 +477,10 @@ impl ResourceGate {
             (obs.state, obs.processes)
         } else {
             let start = Instant::now();
-            let (state, evidence) = self.monitor.snapshot_with_process_evidence();
+            let (state, evidence) =
+                self.with_sync_monitor(SystemMonitor::snapshot_with_process_evidence);
             self.total_wait_time += start.elapsed();
-            (state, evidence.map(std::sync::Arc::new))
+            (state, evidence.map(Arc::new))
         };
         let reason = self.check_state(&state);
         let clean = reason.is_none();
@@ -599,7 +630,7 @@ impl ResourceGate {
 
         let start = Instant::now();
         loop {
-            let state = self.monitor.snapshot();
+            let state = self.with_sync_monitor(SystemMonitor::snapshot);
             if self.check_state(&state).is_none() {
                 crate::report::clear_status();
                 return; // system is quiet, proceed
