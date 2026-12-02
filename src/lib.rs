@@ -441,11 +441,12 @@ pub fn run_passes<F: FnMut(&mut Suite)>(
     for cmp in &aggregated.comparisons {
         report::print_group(cmp, aggregated.timer_resolution_ns);
     }
-    report::print_footer(
+    report::print_footer_with_status(
         aggregated.total_time,
         aggregated.gate_waits,
         aggregated.gate_wait_time,
         aggregated.unreliable,
+        aggregated.has_unobserved_rounds(),
     );
 
     aggregated
@@ -1056,11 +1057,12 @@ fn run_processes_planned(
     for cmp in &aggregated.comparisons {
         report::print_group(cmp, aggregated.timer_resolution_ns);
     }
-    report::print_footer(
+    report::print_footer_with_status(
         aggregated.total_time,
         aggregated.gate_waits,
         aggregated.gate_wait_time,
         aggregated.unreliable,
+        aggregated.has_unobserved_rounds(),
     );
 
     eprint!("{}", aggregated.process_report());
