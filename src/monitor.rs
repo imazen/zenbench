@@ -125,6 +125,17 @@ impl Monitor {
                 }
                 let monitor = SystemMonitor::for_benchmark();
                 while !done.load(Ordering::Acquire) {
+                    let wait = monitor.time_until_next_cpu_refresh();
+                    if !wait.is_zero() {
+                        let (lock, cvar) = &*target;
+                        let guard = lock.lock().unwrap();
+                        let _ = cvar.wait_timeout_while(guard, wait, |_| {
+                            !done.load(Ordering::Acquire)
+                        });
+                        if done.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
                     let (snapshot, processes) = monitor.snapshot_with_process_evidence();
                     {
                         let (lock, cvar) = &*target;
