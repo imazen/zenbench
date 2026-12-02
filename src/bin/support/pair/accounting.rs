@@ -3,7 +3,10 @@
 //! - Windows: Job Object (`QueryInformationJobObject` `BasicAndIoAccountingInfo`
 //!   vs `sysinfo` host CPU).
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
+use std::time::Duration;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::time::Instant;
 
 pub(super) const LINUX_METHOD: &str = "linux-cgroup-v2-cpu-stat";
 pub(super) const WINDOWS_METHOD: &str = "windows-job-object-accounting";
