@@ -531,6 +531,16 @@ impl SuiteResult {
         crate::charts::save_charts(self, dir.as_ref(), config)
     }
 
+    pub(crate) fn has_unobserved_rounds(&self) -> bool {
+        self.comparisons
+            .iter()
+            .any(|c| c.samples.iter().any(|s| s.gate_clean.is_none()))
+            || self
+                .replicates
+                .iter()
+                .any(SuiteResult::has_unobserved_rounds)
+    }
+
     /// Generate key-value format optimized for LLM consumption and grep.
     ///
     /// One line per benchmark. Every field explicitly named. No positional
@@ -664,6 +674,35 @@ impl SuiteResult {
                     }
                 }
 
+                let sample_total = comp.samples.len();
+                let sample_noisy = comp
+                    .samples
+                    .iter()
+                    .filter(|s| s.gate_clean == Some(false))
+                    .count();
+                let sample_unobserved = comp
+                    .samples
+                    .iter()
+                    .filter(|s| s.gate_clean.is_none())
+                    .count();
+                if sample_noisy > 0 {
+                    meta.push(format!("noisy_rounds={sample_noisy}/{sample_total}"));
+                } else if sample_total == 0 && self.gate_waits > 0 {
+                    meta.push(format!("noisy_rounds={}", self.gate_waits));
+                }
+                if sample_unobserved > 0 {
+                    if sample_unobserved == sample_total {
+                        meta.push("gate=unobserved".to_string());
+                    } else {
+                        meta.push(format!(
+                            "gate=unobserved({sample_unobserved}/{sample_total})"
+                        ));
+                    }
+                }
+                if self.unreliable {
+                    meta.push("unreliable=true".to_string());
+                }
+
                 // Join sections with " | " for visual grouping
                 let mut sections: Vec<String> = Vec::new();
                 sections.push(identity.join(" "));
@@ -695,11 +734,19 @@ impl SuiteResult {
         if let Some(hash) = &self.git_hash {
             out.push_str(&format!("**git:** `{hash}`  \n"));
         }
+        let mut status_suffix = String::new();
+        if self.unreliable {
+            status_suffix.push_str("  **UNRELIABLE**");
+        }
+        if self.has_unobserved_rounds() {
+            status_suffix.push_str("  **UNOBSERVED (gate disabled)**");
+        }
         out.push_str(&format!(
-            "**total:** {:.1}s  **waits:** {} ({:.1}s)\n\n",
+            "**total:** {:.1}s  **waits:** {} ({:.1}s){}\n\n",
             self.total_time.as_secs_f64(),
             self.gate_waits,
-            self.gate_wait_time.as_secs_f64()
+            self.gate_wait_time.as_secs_f64(),
+            status_suffix,
         ));
 
         // Comparison groups
@@ -1422,6 +1469,47 @@ mod tests {
         assert!(
             !llm.contains("throughput="),
             "no throughput should produce no throughput= field, got:\n{llm}"
+        );
+    }
+
+    #[test]
+    fn llm_and_markdown_flag_noisy_unreliable_and_unobserved() {
+        let mut clean = make_suite_result_with_analyses();
+        clean.comparisons[0].samples = vec![
+            RoundSample {
+                gate_clean: Some(true),
+                ..Default::default()
+            };
+            4
+        ];
+        let clean_llm = clean.to_llm();
+        assert!(!clean_llm.contains("noisy_rounds="));
+        assert!(!clean_llm.contains("gate=unobserved"));
+        assert!(!clean_llm.contains("unreliable=true"));
+
+        let mut noisy = clean.clone();
+        noisy.comparisons[0].samples[0].gate_clean = Some(false);
+        noisy.comparisons[0].samples[1].gate_clean = Some(false);
+        noisy.gate_waits = 2;
+        noisy.unreliable = true;
+        let noisy_llm = noisy.to_llm();
+        assert!(noisy_llm.contains("noisy_rounds=2/4"), "got:\n{noisy_llm}");
+        assert!(noisy_llm.contains("unreliable=true"), "got:\n{noisy_llm}");
+        assert!(noisy.to_markdown().contains("**UNRELIABLE**"));
+
+        let mut disabled = clean;
+        for sample in &mut disabled.comparisons[0].samples {
+            sample.gate_clean = None;
+        }
+        let disabled_llm = disabled.to_llm();
+        assert!(
+            disabled_llm.contains("gate=unobserved"),
+            "got:\n{disabled_llm}"
+        );
+        assert!(
+            disabled
+                .to_markdown()
+                .contains("**UNOBSERVED (gate disabled)**")
         );
     }
 

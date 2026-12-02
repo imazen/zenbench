@@ -79,7 +79,26 @@ impl GateConfig {
         }
     }
 
-    /// Disabled — no waiting, no checks.
+    /// Observe-and-warn config: never blocks waiting for rival benchmarks or
+    /// quiet host conditions (`max_wait = Duration::ZERO`), while still running
+    /// the background resource sampler pre-round, mid-round, and post-group so
+    /// noisy rounds and interlopers are visibly flagged in results and reports.
+    ///
+    /// Prefer this over [`GateConfig::disabled`] whenever you want zero
+    /// contention stalls without blinding contamination reporting.
+    pub fn informative() -> Self {
+        Self {
+            max_wait: Duration::ZERO,
+            ..Default::default()
+        }
+    }
+
+    /// Disabled — skips resource sampling and rival checks entirely.
+    ///
+    /// Strongly discouraged for real benchmarks: results produced with a
+    /// disabled gate are visibly marked `unobserved` in reports and cannot pass
+    /// confirmation checks. Use [`GateConfig::informative`] instead if you want
+    /// zero contention blocking while still catching and flagging interlopers.
     pub fn disabled() -> Self {
         Self {
             enabled: false,
@@ -139,6 +158,8 @@ pub struct ResourceGate {
     monitor: SystemMonitor,
     total_waits: usize,
     total_wait_time: Duration,
+    observed_rounds: usize,
+    rival_detected: bool,
     background: Option<crate::monitor::Monitor>,
     last_observation_seq: Option<u64>,
     observation_age_ns: Option<u64>,
@@ -155,6 +176,8 @@ impl ResourceGate {
             config,
             total_waits: 0,
             total_wait_time: Duration::ZERO,
+            observed_rounds: 0,
+            rival_detected: false,
             background: None,
             last_observation_seq: None,
             observation_age_ns: None,
@@ -314,7 +337,7 @@ impl ResourceGate {
         }
 
         let start = Instant::now();
-        let max_wait = Duration::from_secs(30);
+        let max_wait = self.config.max_wait;
         let mut warned = false;
 
         loop {
@@ -375,7 +398,15 @@ impl ResourceGate {
 
             if start.elapsed() >= max_wait {
                 crate::report::clear_status();
-                self.missing_observations = true; // admission failed; result cannot certify quietness
+                self.rival_detected = true;
+                if max_wait.is_zero() {
+                    eprintln!(
+                        "[zenbench] warning: {bench_count} rival benchmark process(es) active \
+                         (informative/no-wait mode; flagging unreliable)"
+                    );
+                } else {
+                    self.missing_observations = true; // admission failed; result cannot certify quietness
+                }
                 return;
             }
 
@@ -404,6 +435,7 @@ impl ResourceGate {
         if !self.config.enabled {
             return None;
         }
+        self.observed_rounds += 1;
         let (state, evidence) = if let Some(background) = &self.background {
             let Some((obs, age)) = background.latest_with_seq() else {
                 self.observation_age_ns = None;
@@ -592,11 +624,13 @@ impl ResourceGate {
     }
 
     /// Whether the benchmark results should be considered unreliable due to
-    /// excessive waiting (indicates a noisy system).
+    /// missing observations, rival benchmark overlap, or excessive noisy rounds.
     #[allow(dead_code)] // May be used by bin targets
     pub fn is_unreliable(&self) -> bool {
         self.missing_observations
-            || (self.config.strict && self.total_waits > self.config.max_wait_count)
+            || self.rival_detected
+            || self.total_waits > self.config.max_wait_count
+            || (self.observed_rounds > 0 && self.total_waits * 4 > self.observed_rounds)
     }
 
     /// Total number of times we had to wait.
@@ -1069,5 +1103,37 @@ mod tests {
         gate.check_post_group_with_timeout(future, Duration::from_millis(5), Some(&mut sample));
         assert_eq!(sample.gate_clean, None);
         assert!(gate.is_unreliable());
+    }
+
+    #[test]
+    fn informative_config_samples_without_blocking_and_flags_majority_noise() {
+        let cfg = GateConfig::informative();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.max_wait, Duration::ZERO);
+        assert!(!cfg.strict);
+
+        let mut gate = ResourceGate::with_synthetic_background(cfg, synthetic_state(0.01, 0));
+        // 4 clean rounds + 1 noisy round = 20% noisy (<= 25%): advisory, not unreliable.
+        for _ in 0..4 {
+            assert_eq!(gate.check_and_record_status(), Some(true));
+        }
+        gate.background
+            .as_ref()
+            .unwrap()
+            .push_synthetic(Instant::now(), synthetic_state(0.75, 2));
+        assert_eq!(gate.check_and_record_status(), Some(false));
+        assert_eq!(gate.total_waits(), 1);
+        assert!(
+            !gate.is_unreliable(),
+            "1/5 noisy rounds (20%) should remain advisory in informative mode"
+        );
+
+        // One more noisy round -> 2/6 noisy (33% > 25%): flagged unreliable even without strict.
+        assert_eq!(gate.check_and_record_status(), Some(false));
+        assert_eq!(gate.total_waits(), 2);
+        assert!(
+            gate.is_unreliable(),
+            "2/6 noisy rounds (>25%) must flag unreliable in informative/default mode"
+        );
     }
 }

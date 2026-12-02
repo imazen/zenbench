@@ -481,11 +481,12 @@ impl Engine {
 
         // Print footer (groups were already printed as they completed)
         if !self.quiet {
-            crate::report::print_footer(
+            crate::report::print_footer_with_status(
                 result.total_time,
                 result.gate_waits,
                 result.gate_wait_time,
                 result.unreliable,
+                result.has_unobserved_rounds(),
             );
         }
 

@@ -112,18 +112,19 @@ pub fn print_header(run_id: &crate::results::RunId, git_hash: Option<&str>, ci: 
 
 /// Print report footer. Call once after all groups.
 #[allow(non_snake_case)]
-pub fn print_footer(
+pub(crate) fn print_footer_with_status(
     total_time: std::time::Duration,
     gate_waits: usize,
     _gate_wait_time: std::time::Duration,
     unreliable: bool,
+    unobserved: bool,
 ) {
     let c = should_color(&std::io::stderr());
     let RESET = pick("\x1b[0m", c);
     let BOLD = pick("\x1b[1m", c);
     let DIM = pick("\x1b[2m", c);
     let RED = pick("\x1b[31m", c);
-    let _YELLOW = pick("\x1b[33m", c);
+    let YELLOW = pick("\x1b[33m", c);
     let BOLD_WHITE = pick("\x1b[1;37m", c);
     eprintln!();
     let mut footer = format!("  {DIM}total: {:.1}s", total_time.as_secs_f64());
@@ -133,7 +134,14 @@ pub fn print_footer(
     footer.push_str(RESET);
     eprintln!("{footer}");
     if unreliable {
-        eprintln!("  {RED}{BOLD}\u{26a0} UNRELIABLE: too many resource gate waits{RESET}");
+        eprintln!(
+            "  {RED}{BOLD}\u{26a0} UNRELIABLE: contaminated or incomplete resource observations{RESET}"
+        );
+    }
+    if unobserved {
+        eprintln!(
+            "  {YELLOW}{BOLD}\u{26a0} UNOBSERVED: resource gate disabled (prefer GateConfig::informative() to sample without blocking){RESET}"
+        );
     }
     eprintln!("{BOLD_WHITE}═══════════════════════════════════════════════════════════════{RESET}");
     eprintln!(
@@ -961,11 +969,12 @@ pub fn print_report(result: &SuiteResult) {
         result.ci_environment.as_deref(),
     );
     print_report_body(result);
-    print_footer(
+    print_footer_with_status(
         result.total_time,
         result.gate_waits,
         result.gate_wait_time,
         result.unreliable,
+        result.has_unobserved_rounds(),
     );
 }
 
