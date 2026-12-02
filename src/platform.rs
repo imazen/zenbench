@@ -84,8 +84,22 @@ fn read_cpu_temp(components: &sysinfo::Components) -> Option<f64> {
 }
 
 impl SystemMonitor {
+    fn process_refresh_kind() -> sysinfo::ProcessRefreshKind {
+        // CPU usage + accumulated CPU time + basic process metadata (pid, parent,
+        // name, start_time) without enumerating Linux userland tasks or reading
+        // cmdline/environ/exe/cwd/root/disk/memory across every process on the host.
+        sysinfo::ProcessRefreshKind::nothing().with_cpu()
+    }
+
+    fn refresh_kind() -> sysinfo::RefreshKind {
+        sysinfo::RefreshKind::nothing()
+            .with_cpu(sysinfo::CpuRefreshKind::nothing().with_cpu_usage())
+            .with_memory(sysinfo::MemoryRefreshKind::nothing().with_ram())
+            .with_processes(Self::process_refresh_kind())
+    }
+
     pub fn new() -> Self {
-        let sys = System::new_all(); // establishes the first CPU sample
+        let sys = System::new_with_specifics(Self::refresh_kind()); // establishes the first CPU sample
         let initial_components = sysinfo::Components::new_with_refreshed_list();
         let has_sensor = read_cpu_temp(&initial_components).is_some();
         #[cfg(target_os = "macos")]
@@ -146,6 +160,11 @@ impl SystemMonitor {
         self.snapshot_inner(workers, false).0
     }
 
+    pub(crate) fn time_until_next_cpu_refresh(&self) -> std::time::Duration {
+        let last = *self.last_cpu_refresh.lock().unwrap();
+        sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(last.elapsed())
+    }
+
     pub(crate) fn snapshot_with_process_evidence(&self) -> (SystemState, Option<ProcessEvidence>) {
         self.snapshot_inner(&[], std::env::var_os("ZENBENCH_GATE_DIAGNOSTICS").is_some())
     }
@@ -167,14 +186,18 @@ impl SystemMonitor {
         };
         let refresh_started = Instant::now();
         let mut sys = self.sys.lock().unwrap();
-        sys.refresh_cpu_all();
+        sys.refresh_cpu_usage();
         let cpu_refresh_elapsed = refresh_started.elapsed();
         let global_agg_before_procs = f64::from(sys.global_cpu_usage());
         let memory_started = Instant::now();
-        sys.refresh_memory();
+        sys.refresh_memory_specifics(sysinfo::MemoryRefreshKind::nothing().with_ram());
         let memory_refresh_elapsed = memory_started.elapsed();
         let procs_started = Instant::now();
-        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        sys.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::All,
+            true,
+            Self::process_refresh_kind(),
+        );
         #[cfg(target_os = "macos")]
         let process_sample_at = Instant::now();
         let procs_refresh_elapsed = procs_started.elapsed();

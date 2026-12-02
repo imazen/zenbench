@@ -363,6 +363,10 @@ impl Engine {
             .count();
         let mut any_unreliable = self.lock_dir.is_some() && lock.is_none();
         let mut groups_done: usize = 0;
+        let mut shared_monitor: Option<(
+            Option<Vec<usize>>,
+            std::sync::Arc<crate::monitor::Monitor>,
+        )> = None;
 
         // Run comparison groups (interleaved), streaming results to file
         for group in &mut self.suite.groups {
@@ -380,6 +384,8 @@ impl Engine {
             if let Some(l) = lock.as_ref() {
                 l.update_benchmark(&group.name);
             }
+            let is_last_group = groups_done + 1 == total_groups;
+            let wait_post_group = confirming || is_last_group;
             // The sampler excludes the benchmark owner, including its threads.
             let mut gate = ResourceGate::new(self.gate_config.clone());
             let result = run_comparison_group(
@@ -390,6 +396,8 @@ impl Engine {
                 timer_res,
                 &cpu_session,
                 self.suite.affinity_cores.as_deref(),
+                &mut shared_monitor,
+                wait_post_group,
             );
             any_unreliable |= gate.is_unreliable();
             total_gate_waits += gate.total_waits();
@@ -443,6 +451,7 @@ impl Engine {
                     .unwrap_or_else(|e| panic!("cannot checkpoint benchmark attempt: {e}"));
             }
         }
+        drop(shared_monitor);
 
         let total_time = start.elapsed();
 
@@ -481,11 +490,12 @@ impl Engine {
 
         // Print footer (groups were already printed as they completed)
         if !self.quiet {
-            crate::report::print_footer(
+            crate::report::print_footer_with_status(
                 result.total_time,
                 result.gate_waits,
                 result.gate_wait_time,
                 result.unreliable,
+                result.has_unobserved_rounds(),
             );
         }
 
@@ -495,6 +505,7 @@ impl Engine {
 }
 
 /// Run a comparison group with interleaved execution.
+#[allow(clippy::too_many_arguments)]
 fn run_comparison_group(
     group: &mut BenchGroup,
     gate: &mut ResourceGate,
@@ -503,6 +514,8 @@ fn run_comparison_group(
     timer_resolution_ns: u64,
     cpu_session: &platform::CpuSession,
     suite_affinity: Option<&[usize]>,
+    shared_monitor: &mut Option<(Option<Vec<usize>>, std::sync::Arc<crate::monitor::Monitor>)>,
+    wait_post_group: bool,
 ) -> ComparisonResult {
     let environment =
         platform::configured_affinity().unwrap_or_else(|e| panic!("benchmark affinity: {e}"));
@@ -553,12 +566,20 @@ fn run_comparison_group(
     // verified process-boundary affinity, so a narrowly pinned group does not
     // force the sampler to compete on the measured CPUs. Its startup wait is
     // still inside the group's time budget.
-    gate.wait_for_no_benchmarks();
-    gate.start_monitoring(match &observer {
-        #[cfg(any(target_os = "linux", target_os = "windows"))]
-        platform::ObserverSelection::OutsideCoordinatorMask(mask) => Some(mask.clone()),
-        platform::ObserverSelection::Inherited(_) => None,
-    });
+    // Check for rival benchmarks once when starting a new monitor (suite start
+    // or observer mask change); ongoing foreign load across groups is tracked
+    // continuously by the shared background Monitor.
+    if shared_monitor.is_none() {
+        gate.wait_for_no_benchmarks();
+    }
+    gate.start_or_reuse_monitoring(
+        match &observer {
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            platform::ObserverSelection::OutsideCoordinatorMask(mask) => Some(mask.clone()),
+            platform::ObserverSelection::Inherited(_) => None,
+        },
+        shared_monitor,
+    );
     if std::env::var_os("ZENBENCH_GATE_TRACE").is_some() {
         eprintln!(
             "[zenbench gate] sampler effective_cpus={:?}",
@@ -802,6 +823,8 @@ fn run_comparison_group(
 
         measurement_time += round_start.elapsed();
         verify();
+        // Catch any interloper observed by the background sampler while this round ran.
+        gate.check_round_mid(&mut retained);
         retained_samples.push(retained);
         completed_rounds += 1;
 
@@ -923,6 +946,14 @@ fn run_comparison_group(
                 break;
             }
         }
+    }
+
+    // Closing post-group boundary observation: catch interlopers that started
+    // during the final round before the sampler's next ~200ms tick landed.
+    // Confirm runs check every group; Iterate runs check the final group once
+    // while intermediate groups stay covered by the shared live sampler.
+    if wait_post_group {
+        gate.check_post_group(Instant::now(), retained_samples.last_mut());
     }
 
     // Phase 3: Compute paired statistics
@@ -1394,6 +1425,7 @@ mod observer_tests {
             config.auto_rounds = false;
         });
         let mut gate = crate::ResourceGate::new(GateConfig::default());
+        let mut shared_monitor = None;
         let result = run_comparison_group(
             &mut suite.groups[0],
             &mut gate,
@@ -1402,6 +1434,8 @@ mod observer_tests {
             platform::timer_resolution_ns(),
             session,
             None,
+            &mut shared_monitor,
+            true,
         );
         (result, gate)
     }

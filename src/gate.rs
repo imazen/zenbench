@@ -1,4 +1,5 @@
 use crate::platform::{SystemMonitor, SystemState};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Configuration for resource gating.
@@ -79,7 +80,26 @@ impl GateConfig {
         }
     }
 
-    /// Disabled — no waiting, no checks.
+    /// Observe-and-warn config: never blocks waiting for rival benchmarks or
+    /// quiet host conditions (`max_wait = Duration::ZERO`), while still running
+    /// the background resource sampler pre-round, mid-round, and post-group so
+    /// noisy rounds and interlopers are visibly flagged in results and reports.
+    ///
+    /// Prefer this over [`GateConfig::disabled`] whenever you want zero
+    /// contention stalls without blinding contamination reporting.
+    pub fn informative() -> Self {
+        Self {
+            max_wait: Duration::ZERO,
+            ..Default::default()
+        }
+    }
+
+    /// Disabled — skips resource sampling and rival checks entirely.
+    ///
+    /// Strongly discouraged for real benchmarks: results produced with a
+    /// disabled gate are visibly marked `unobserved` in reports and cannot pass
+    /// confirmation checks. Use [`GateConfig::informative`] instead if you want
+    /// zero contention blocking while still catching and flagging interlopers.
     pub fn disabled() -> Self {
         Self {
             enabled: false,
@@ -136,10 +156,15 @@ impl std::fmt::Display for GateReason {
 /// The resource gate: checks system state and waits for favorable conditions.
 pub struct ResourceGate {
     config: GateConfig,
-    monitor: SystemMonitor,
+    /// Fallback synchronous monitor, initialized lazily only when a caller uses
+    /// `check()`/`wait_for_clear()`/`brief_wait()` without a background `Monitor`.
+    monitor: Mutex<Option<SystemMonitor>>,
     total_waits: usize,
     total_wait_time: Duration,
-    background: Option<crate::monitor::Monitor>,
+    observed_rounds: usize,
+    rival_detected: bool,
+    background: Option<Arc<crate::monitor::Monitor>>,
+    last_observation_seq: Option<u64>,
     observation_age_ns: Option<u64>,
     last_observation: Option<String>,
     missing_observations: bool,
@@ -150,11 +175,14 @@ pub struct ResourceGate {
 impl ResourceGate {
     pub fn new(config: GateConfig) -> Self {
         Self {
-            monitor: SystemMonitor::new(),
+            monitor: Mutex::new(None),
             config,
             total_waits: 0,
             total_wait_time: Duration::ZERO,
+            observed_rounds: 0,
+            rival_detected: false,
             background: None,
+            last_observation_seq: None,
             observation_age_ns: None,
             last_observation: None,
             missing_observations: false,
@@ -163,12 +191,42 @@ impl ResourceGate {
         }
     }
 
-    pub(crate) fn start_monitoring(&mut self, observer_cpus: Option<Vec<usize>>) {
-        if self.config.enabled && self.background.is_none() {
-            let start = Instant::now();
-            self.background = Some(crate::monitor::Monitor::start(observer_cpus));
-            self.total_wait_time += start.elapsed();
+    fn with_sync_monitor<R>(&self, f: impl FnOnce(&SystemMonitor) -> R) -> R {
+        let mut guard = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        let monitor = guard.get_or_insert_with(SystemMonitor::new);
+        f(monitor)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_synthetic_background(config: GateConfig, initial: SystemState) -> Self {
+        let mut gate = Self::new(config);
+        gate.background = Some(Arc::new(crate::monitor::Monitor::synthetic(initial)));
+        gate
+    }
+
+    pub(crate) fn start_or_reuse_monitoring(
+        &mut self,
+        observer_cpus: Option<Vec<usize>>,
+        shared: &mut Option<(Option<Vec<usize>>, Arc<crate::monitor::Monitor>)>,
+    ) {
+        if !self.config.enabled || self.background.is_some() {
+            return;
         }
+        if let Some((mask, monitor)) = shared.as_ref() {
+            if *mask == observer_cpus {
+                self.last_observation_seq = monitor.latest_with_seq().map(|(obs, _)| obs.seq);
+                self.background = Some(Arc::clone(monitor));
+                return;
+            }
+        }
+        // Release any prior monitor with a different observer mask before spawning a new one.
+        *shared = None;
+        let start = Instant::now();
+        let monitor = Arc::new(crate::monitor::Monitor::start(observer_cpus.clone()));
+        self.total_wait_time += start.elapsed();
+        self.last_observation_seq = monitor.latest_with_seq().map(|(obs, _)| obs.seq);
+        self.background = Some(Arc::clone(&monitor));
+        *shared = Some((observer_cpus, monitor));
     }
 
     /// The resource sampler's reported effective mask after startup, when
@@ -200,7 +258,7 @@ impl ResourceGate {
             return None;
         }
 
-        let state = self.monitor.snapshot();
+        let state = self.with_sync_monitor(SystemMonitor::snapshot);
         self.check_state(&state)
     }
 
@@ -253,7 +311,7 @@ impl ResourceGate {
         let start = Instant::now();
         let mut last_status = Instant::now() - Duration::from_secs(10); // force first update
         loop {
-            let state = self.monitor.snapshot();
+            let state = self.with_sync_monitor(SystemMonitor::snapshot);
             match self.check_state(&state) {
                 None => {
                     crate::report::clear_status();
@@ -305,14 +363,18 @@ impl ResourceGate {
         }
 
         let start = Instant::now();
-        let max_wait = Duration::from_secs(30);
+        let max_wait = self.config.max_wait;
         let mut warned = false;
 
         loop {
-            // Use a fresh System scan for process detection (the monitor
-            // may not refresh process command lines in its snapshot).
+            // Use a fresh minimal process scan (names + argv[0] only, no tasks
+            // or environ/exe/cwd/disk/cpu overhead).
             let mut sys = sysinfo::System::new();
-            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            sys.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::All,
+                true,
+                sysinfo::ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+            );
 
             // Exclude our entire ancestor chain (cargo, the shell, CI
             // runners, wrappers like run-heavy). `cargo bench --bench
@@ -366,7 +428,15 @@ impl ResourceGate {
 
             if start.elapsed() >= max_wait {
                 crate::report::clear_status();
-                self.missing_observations = true; // admission failed; result cannot certify quietness
+                self.rival_detected = true;
+                if max_wait.is_zero() {
+                    eprintln!(
+                        "[zenbench] warning: {bench_count} rival benchmark process(es) active \
+                         (informative/no-wait mode; flagging unreliable)"
+                    );
+                } else {
+                    self.missing_observations = true; // admission failed; result cannot certify quietness
+                }
                 return;
             }
 
@@ -395,19 +465,22 @@ impl ResourceGate {
         if !self.config.enabled {
             return None;
         }
+        self.observed_rounds += 1;
         let (state, evidence) = if let Some(background) = &self.background {
-            let Some((age, state, evidence)) = background.latest() else {
+            let Some((obs, age)) = background.latest_with_seq() else {
                 self.observation_age_ns = None;
                 self.missing_observations = true;
                 return None;
             };
+            self.last_observation_seq = Some(obs.seq);
             self.observation_age_ns = Some(age.as_nanos().min(u64::MAX as u128) as u64);
-            (state, evidence)
+            (obs.state, obs.processes)
         } else {
             let start = Instant::now();
-            let (state, evidence) = self.monitor.snapshot_with_process_evidence();
+            let (state, evidence) =
+                self.with_sync_monitor(SystemMonitor::snapshot_with_process_evidence);
             self.total_wait_time += start.elapsed();
-            (state, evidence.map(std::sync::Arc::new))
+            (state, evidence.map(Arc::new))
         };
         let reason = self.check_state(&state);
         let clean = reason.is_none();
@@ -447,6 +520,100 @@ impl ResourceGate {
         }
     }
 
+    fn apply_follow_up_observations(
+        &mut self,
+        phase: &str,
+        observations: &[crate::monitor::SequencedObservation],
+        sample: &mut crate::results::RoundSample,
+    ) {
+        for obs in observations {
+            self.last_observation_seq = Some(obs.seq);
+            if let Some(reason) = self.check_state(&obs.state) {
+                let age_ns = obs.observed_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let text = format!("{phase}: reason={reason:?} state={:?}", obs.state);
+                if std::env::var_os("ZENBENCH_GATE_TRACE").is_some() {
+                    eprintln!(
+                        "[zenbench gate] {phase} clean=false reason={reason:?} state={:?}",
+                        obs.state
+                    );
+                }
+                self.observation_age_ns = Some(age_ns);
+                self.last_observation = Some(text);
+                if let Some(evidence) = &obs.processes {
+                    self.retain_process_evidence(evidence);
+                }
+                if sample.gate_clean != Some(false) {
+                    self.total_waits += 1;
+                    sample.gate_clean = Some(false);
+                }
+                sample.gate_observation_age_ns = Some(age_ns);
+                sample.gate_observation = self.last_observation.clone();
+            }
+        }
+    }
+
+    /// Non-blocking mid-round check: inspect every sampler tick completed while
+    /// this round ran so transient interlopers aren't lost between rounds.
+    pub(crate) fn check_round_mid(&mut self, sample: &mut crate::results::RoundSample) {
+        if !self.config.enabled {
+            return;
+        }
+        let observations = match &self.background {
+            Some(background) => {
+                background.observations_since(self.last_observation_seq.unwrap_or(0))
+            }
+            None => return,
+        };
+        if !observations.is_empty() {
+            self.apply_follow_up_observations("mid", &observations, sample);
+        }
+    }
+
+    /// Post-group closing boundary check: wait for one sampler tick completing
+    /// at or after `group_end` so an interloper that began during the final
+    /// round is caught even after the round loop exits.
+    pub(crate) fn check_post_group(
+        &mut self,
+        group_end: Instant,
+        last_sample: Option<&mut crate::results::RoundSample>,
+    ) {
+        self.check_post_group_with_timeout(group_end, Duration::from_secs(2), last_sample);
+    }
+
+    pub(crate) fn check_post_group_with_timeout(
+        &mut self,
+        group_end: Instant,
+        timeout: Duration,
+        last_sample: Option<&mut crate::results::RoundSample>,
+    ) {
+        if !self.config.enabled {
+            return;
+        }
+        let Some(sample) = last_sample else {
+            return;
+        };
+        let (wait_elapsed, arrived, observations) = match &self.background {
+            Some(background) => {
+                let wait_start = Instant::now();
+                let arrived = background.wait_for_observation_after(group_end, timeout);
+                let wait_elapsed = wait_start.elapsed();
+                let observations =
+                    background.observations_since(self.last_observation_seq.unwrap_or(0));
+                (wait_elapsed, arrived, observations)
+            }
+            None => return,
+        };
+        self.total_wait_time += wait_elapsed;
+        if !observations.is_empty() {
+            self.apply_follow_up_observations("post", &observations, sample);
+        }
+        if arrived.is_none() {
+            self.missing_observations = true;
+            if sample.gate_clean != Some(false) {
+                sample.gate_clean = None;
+            }
+        }
+    }
     /// Brief non-blocking gate check. Waits up to `max_wait` for conditions to
     /// improve, then proceeds regardless. Shows a single status line during the
     /// wait, clears it when done.
@@ -463,7 +630,7 @@ impl ResourceGate {
 
         let start = Instant::now();
         loop {
-            let state = self.monitor.snapshot();
+            let state = self.with_sync_monitor(SystemMonitor::snapshot);
             if self.check_state(&state).is_none() {
                 crate::report::clear_status();
                 return; // system is quiet, proceed
@@ -488,11 +655,13 @@ impl ResourceGate {
     }
 
     /// Whether the benchmark results should be considered unreliable due to
-    /// excessive waiting (indicates a noisy system).
+    /// missing observations, rival benchmark overlap, or excessive noisy rounds.
     #[allow(dead_code)] // May be used by bin targets
     pub fn is_unreliable(&self) -> bool {
         self.missing_observations
-            || (self.config.strict && self.total_waits > self.config.max_wait_count)
+            || self.rival_detected
+            || self.total_waits > self.config.max_wait_count
+            || (self.observed_rounds > 0 && self.total_waits * 4 > self.observed_rounds)
     }
 
     /// Total number of times we had to wait.
@@ -812,6 +981,190 @@ mod tests {
         assert_eq!(
             gate.last_observation.as_deref(),
             Some(" process_windows_truncated=true")
+        );
+    }
+
+    fn synthetic_state(cpu_load: f64, heavy_process_count: usize) -> SystemState {
+        SystemState {
+            cpu_load,
+            available_ram_bytes: 8 * 1024 * 1024 * 1024,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            cpu_temp_c: None,
+            heavy_process_count,
+        }
+    }
+
+    #[test]
+    fn mid_round_transient_interloper_flags_round_even_after_recovery() {
+        let mut cfg = GateConfig::strict();
+        cfg.max_wait_count = 0;
+        let mut gate = ResourceGate::with_synthetic_background(cfg, synthetic_state(0.01, 0));
+
+        let mut sample = crate::results::RoundSample {
+            gate_clean: gate.check_and_record_status(),
+            gate_observation_age_ns: gate.observation_age_ns(),
+            gate_observation: gate.last_observation(),
+            ..Default::default()
+        };
+        assert_eq!(sample.gate_clean, Some(true));
+        assert_eq!(gate.total_waits(), 0);
+
+        // Interloper spikes mid-round and subsides before the round finishes.
+        let bg = gate.background.as_ref().unwrap();
+        bg.push_synthetic(Instant::now(), synthetic_state(0.75, 2));
+        bg.push_synthetic(Instant::now(), synthetic_state(0.01, 0));
+
+        gate.check_round_mid(&mut sample);
+        assert_eq!(sample.gate_clean, Some(false));
+        assert!(
+            sample
+                .gate_observation
+                .as_deref()
+                .is_some_and(|s| s.starts_with("mid:"))
+        );
+        assert_eq!(gate.total_waits(), 1);
+        assert!(gate.is_unreliable());
+    }
+
+    #[test]
+    fn post_group_interloper_flags_final_round() {
+        let mut cfg = GateConfig::strict();
+        cfg.max_wait_count = 0;
+        let mut gate = ResourceGate::with_synthetic_background(cfg, synthetic_state(0.01, 0));
+
+        let mut sample = crate::results::RoundSample {
+            gate_clean: gate.check_and_record_status(),
+            gate_observation_age_ns: gate.observation_age_ns(),
+            gate_observation: gate.last_observation(),
+            ..Default::default()
+        };
+        assert_eq!(sample.gate_clean, Some(true));
+
+        let group_end = Instant::now();
+        // Post-group sampler tick lands at or after group_end with foreign load.
+        gate.background.as_ref().unwrap().push_synthetic(
+            group_end + Duration::from_millis(1),
+            synthetic_state(0.40, 1),
+        );
+
+        gate.check_post_group_with_timeout(
+            group_end,
+            Duration::from_millis(100),
+            Some(&mut sample),
+        );
+        assert_eq!(sample.gate_clean, Some(false));
+        assert!(
+            sample
+                .gate_observation
+                .as_deref()
+                .is_some_and(|s| s.starts_with("post:"))
+        );
+        assert_eq!(gate.total_waits(), 1);
+        assert!(gate.is_unreliable());
+    }
+
+    #[test]
+    fn post_group_clean_keeps_round_clean_and_no_double_counting() {
+        let mut cfg = GateConfig::strict();
+        cfg.max_wait_count = 0;
+        let mut gate =
+            ResourceGate::with_synthetic_background(cfg.clone(), synthetic_state(0.01, 0));
+
+        let mut sample = crate::results::RoundSample {
+            gate_clean: gate.check_and_record_status(),
+            gate_observation_age_ns: gate.observation_age_ns(),
+            gate_observation: gate.last_observation(),
+            ..Default::default()
+        };
+        let group_end = Instant::now();
+        gate.background.as_ref().unwrap().push_synthetic(
+            group_end + Duration::from_millis(1),
+            synthetic_state(0.01, 0),
+        );
+        gate.check_post_group_with_timeout(
+            group_end,
+            Duration::from_millis(100),
+            Some(&mut sample),
+        );
+        assert_eq!(sample.gate_clean, Some(true));
+        assert_eq!(gate.total_waits(), 0);
+        assert!(!gate.is_unreliable());
+
+        // Pre-round failure followed by mid + post failures counts once per round.
+        let mut noisy_gate = ResourceGate::with_synthetic_background(cfg, synthetic_state(0.80, 2));
+        let mut dirty = crate::results::RoundSample {
+            gate_clean: noisy_gate.check_and_record_status(),
+            ..Default::default()
+        };
+        assert_eq!(dirty.gate_clean, Some(false));
+        assert_eq!(noisy_gate.total_waits(), 1);
+        let end = Instant::now();
+        noisy_gate
+            .background
+            .as_ref()
+            .unwrap()
+            .push_synthetic(end, synthetic_state(0.85, 3));
+        noisy_gate.check_round_mid(&mut dirty);
+        noisy_gate
+            .background
+            .as_ref()
+            .unwrap()
+            .push_synthetic(end + Duration::from_millis(1), synthetic_state(0.90, 4));
+        noisy_gate.check_post_group_with_timeout(end, Duration::from_millis(100), Some(&mut dirty));
+        assert_eq!(dirty.gate_clean, Some(false));
+        assert_eq!(
+            noisy_gate.total_waits(),
+            1,
+            "mid/post checks must not double-count an already flagged round"
+        );
+    }
+
+    #[test]
+    fn post_group_timeout_fails_closed() {
+        let cfg = GateConfig::strict();
+        let mut gate = ResourceGate::with_synthetic_background(cfg, synthetic_state(0.01, 0));
+
+        let mut sample = crate::results::RoundSample {
+            gate_clean: gate.check_and_record_status(),
+            ..Default::default()
+        };
+        assert_eq!(sample.gate_clean, Some(true));
+
+        let future = Instant::now() + Duration::from_secs(60);
+        gate.check_post_group_with_timeout(future, Duration::from_millis(5), Some(&mut sample));
+        assert_eq!(sample.gate_clean, None);
+        assert!(gate.is_unreliable());
+    }
+
+    #[test]
+    fn informative_config_samples_without_blocking_and_flags_majority_noise() {
+        let cfg = GateConfig::informative();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.max_wait, Duration::ZERO);
+        assert!(!cfg.strict);
+
+        let mut gate = ResourceGate::with_synthetic_background(cfg, synthetic_state(0.01, 0));
+        // 4 clean rounds + 1 noisy round = 20% noisy (<= 25%): advisory, not unreliable.
+        for _ in 0..4 {
+            assert_eq!(gate.check_and_record_status(), Some(true));
+        }
+        gate.background
+            .as_ref()
+            .unwrap()
+            .push_synthetic(Instant::now(), synthetic_state(0.75, 2));
+        assert_eq!(gate.check_and_record_status(), Some(false));
+        assert_eq!(gate.total_waits(), 1);
+        assert!(
+            !gate.is_unreliable(),
+            "1/5 noisy rounds (20%) should remain advisory in informative mode"
+        );
+
+        // One more noisy round -> 2/6 noisy (33% > 25%): flagged unreliable even without strict.
+        assert_eq!(gate.check_and_record_status(), Some(false));
+        assert_eq!(gate.total_waits(), 2);
+        assert!(
+            gate.is_unreliable(),
+            "2/6 noisy rounds (>25%) must flag unreliable in informative/default mode"
         );
     }
 }

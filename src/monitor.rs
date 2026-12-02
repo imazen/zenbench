@@ -1,17 +1,64 @@
 //! Resource observations collected independently of benchmark-round scheduling.
 use crate::platform::{ProcessEvidence, SystemMonitor, SystemState};
+use std::collections::VecDeque;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-type Observation = (Instant, SystemState, Option<Arc<ProcessEvidence>>);
+#[derive(Clone)]
+pub(crate) struct SequencedObservation {
+    pub(crate) seq: u64,
+    pub(crate) observed_at: Instant,
+    pub(crate) state: SystemState,
+    pub(crate) processes: Option<Arc<ProcessEvidence>>,
+}
+
+const MAX_HISTORY: usize = 256;
+
+struct MonitorState {
+    next_seq: u64,
+    latest: Option<SequencedObservation>,
+    history: VecDeque<SequencedObservation>,
+}
+
+impl MonitorState {
+    fn new() -> Self {
+        Self {
+            next_seq: 1,
+            latest: None,
+            history: VecDeque::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        observed_at: Instant,
+        state: SystemState,
+        processes: Option<Arc<ProcessEvidence>>,
+    ) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let obs = SequencedObservation {
+            seq,
+            observed_at,
+            state,
+            processes,
+        };
+        if self.history.len() >= MAX_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(obs.clone());
+        self.latest = Some(obs);
+        seq
+    }
+}
 
 pub(crate) struct Monitor {
-    latest: Arc<Mutex<Option<Observation>>>,
+    state: Arc<(Mutex<MonitorState>, Condvar)>,
     stop: Arc<AtomicBool>,
     // Mutex supplies an unwind boundary for the opaque JoinHandle. No monitor
     // mutation exposes partially updated state: observations use their own Mutex,
@@ -35,9 +82,9 @@ impl Monitor {
     /// the startup channel, the worker is joined, and startup aborts — never
     /// a silent fallback onto the measured CPUs.
     pub(crate) fn start(observer_cpus: Option<Vec<usize>>) -> Self {
-        let latest = Arc::new(Mutex::new(None));
+        let state = Arc::new((Mutex::new(MonitorState::new()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let target = latest.clone();
+        let target = state.clone();
         let done = stop.clone();
         let (ready, receive) = mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
@@ -78,8 +125,24 @@ impl Monitor {
                 }
                 let monitor = SystemMonitor::for_benchmark();
                 while !done.load(Ordering::Acquire) {
-                    let (state, processes) = monitor.snapshot_with_process_evidence();
-                    *target.lock().unwrap() = Some((Instant::now(), state, processes.map(Arc::new)));
+                    let wait = monitor.time_until_next_cpu_refresh();
+                    if !wait.is_zero() {
+                        let (lock, cvar) = &*target;
+                        let guard = lock.lock().unwrap();
+                        let _ = cvar.wait_timeout_while(guard, wait, |_| {
+                            !done.load(Ordering::Acquire)
+                        });
+                        if done.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    let (snapshot, processes) = monitor.snapshot_with_process_evidence();
+                    {
+                        let (lock, cvar) = &*target;
+                        let mut guard = lock.lock().unwrap();
+                        guard.push(Instant::now(), snapshot, processes.map(Arc::new));
+                        cvar.notify_all();
+                    }
                     let _ = ready.try_send(Ok(effective.clone()));
                 }
             })
@@ -97,24 +160,102 @@ impl Monitor {
             }
         };
         Self {
-            latest,
+            state,
             stop,
             worker: Mutex::new(Some(worker)),
             observer_effective_cpus,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn synthetic(initial: SystemState) -> Self {
+        let mut inner = MonitorState::new();
+        inner.push(Instant::now(), initial, None);
+        Self {
+            state: Arc::new((Mutex::new(inner), Condvar::new())),
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+            observer_effective_cpus: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_synthetic(&self, observed_at: Instant, snapshot: SystemState) -> u64 {
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        let seq = guard.push(observed_at, snapshot, None);
+        cvar.notify_all();
+        seq
+    }
+
+    #[allow(dead_code)] // Used by unit tests
     pub(crate) fn latest(&self) -> Option<(Duration, SystemState, Option<Arc<ProcessEvidence>>)> {
-        let latest = self.latest.lock().ok()?;
-        let (time, state, processes) = latest.as_ref()?;
-        let age = time.elapsed();
-        (age <= Duration::from_secs(1)).then(|| (age, state.clone(), processes.clone()))
+        self.latest_with_seq()
+            .map(|(obs, age)| (age, obs.state, obs.processes))
+    }
+
+    pub(crate) fn latest_with_seq(&self) -> Option<(SequencedObservation, Duration)> {
+        let guard = self.state.0.lock().ok()?;
+        let obs = guard.latest.as_ref()?;
+        let age = obs.observed_at.elapsed();
+        (age <= Duration::from_secs(1)).then(|| (obs.clone(), age))
+    }
+
+    /// Return all retained observations completed strictly after `after_seq`.
+    pub(crate) fn observations_since(&self, after_seq: u64) -> Vec<SequencedObservation> {
+        let Ok(guard) = self.state.0.lock() else {
+            return Vec::new();
+        };
+        guard
+            .history
+            .iter()
+            .filter(|obs| obs.seq > after_seq)
+            .cloned()
+            .collect()
+    }
+
+    /// Wait until an observation completes at or after `after_time` (or `timeout` elapses).
+    ///
+    /// Used once after the final measurement round so an interloper that began
+    /// during the final round is observed across the closing CPU-delta interval.
+    pub(crate) fn wait_for_observation_after(
+        &self,
+        after_time: Instant,
+        timeout: Duration,
+    ) -> Option<SequencedObservation> {
+        let deadline = Instant::now() + timeout;
+        let (lock, cvar) = &*self.state;
+        let mut guard = lock.lock().ok()?;
+        loop {
+            if let Some(obs) = guard.latest.as_ref() {
+                if obs.observed_at >= after_time {
+                    return Some(obs.clone());
+                }
+            }
+            if self.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (new_guard, wait_res) = cvar.wait_timeout(guard, remaining).ok()?;
+            guard = new_guard;
+            if wait_res.timed_out() {
+                return guard
+                    .latest
+                    .as_ref()
+                    .filter(|obs| obs.observed_at >= after_time)
+                    .cloned();
+            }
+        }
     }
 }
 
 impl Drop for Monitor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.state.1.notify_all();
         if let Some(worker) = self
             .worker
             .get_mut()
@@ -133,7 +274,15 @@ mod tests {
     #[test]
     fn repeated_reads_do_not_advance_or_wait_for_cpu_refresh() {
         let monitor = Monitor::start(None);
-        let first = monitor.latest.lock().unwrap().as_ref().unwrap().0;
+        let first = monitor
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .latest
+            .as_ref()
+            .unwrap()
+            .observed_at;
         for _ in 0..100 {
             assert!(monitor.latest().is_some());
         }
@@ -148,11 +297,58 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
-        monitor.latest.lock().unwrap().as_mut().unwrap().0 = first - Duration::from_secs(2);
+        monitor
+            .state
+            .0
+            .lock()
+            .unwrap()
+            .latest
+            .as_mut()
+            .unwrap()
+            .observed_at = first - Duration::from_secs(2);
         assert!(
             monitor.latest().is_none(),
             "stale observations must be unknown"
         );
+    }
+
+    #[test]
+    fn observations_since_retains_intermediate_snapshots() {
+        let clean = SystemState {
+            cpu_load: 0.01,
+            available_ram_bytes: 8 * 1024 * 1024 * 1024,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            cpu_temp_c: None,
+            heavy_process_count: 0,
+        };
+        let noisy = SystemState {
+            cpu_load: 0.85,
+            heavy_process_count: 2,
+            ..clean.clone()
+        };
+        let monitor = Monitor::synthetic(clean.clone());
+        let (obs0, _) = monitor.latest_with_seq().unwrap();
+        assert!(monitor.observations_since(obs0.seq).is_empty());
+
+        let t1 = Instant::now();
+        monitor.push_synthetic(t1, noisy);
+        let t2 = Instant::now();
+        monitor.push_synthetic(t2, clean);
+
+        let mid = monitor.observations_since(obs0.seq);
+        assert_eq!(mid.len(), 2);
+        assert!(mid[0].state.cpu_load > 0.80);
+        assert!(mid[1].state.cpu_load < 0.05);
+    }
+
+    #[test]
+    fn wait_for_observation_after_wakes_on_fresh_sample() {
+        let monitor = Monitor::start(None);
+        let marker = Instant::now();
+        let obs = monitor
+            .wait_for_observation_after(marker, Duration::from_secs(2))
+            .expect("sampler must publish a post-marker observation");
+        assert!(obs.observed_at >= marker);
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
