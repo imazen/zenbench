@@ -20,7 +20,7 @@ pub(crate) fn run(
     let started = Instant::now();
     let budget = Duration::from_secs(wait);
     let mut reservation =
-        crate::coordination::Reservation::acquire("nice background task", budget)?;
+        crate::coordination::Reservation::acquire_shared("nice background task", budget)?;
     let monitor = zenbench::platform::SystemMonitor::new();
     let state = loop {
         let state = monitor.snapshot();

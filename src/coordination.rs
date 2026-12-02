@@ -18,6 +18,8 @@ struct Ticket {
     start: u64,
     activity: String,
     running: bool,
+    #[serde(default)]
+    shared: bool,
 }
 
 pub(crate) struct Reservation {
@@ -54,13 +56,42 @@ pub(crate) fn directory() -> io::Result<PathBuf> {
 
 fn process_table() -> sysinfo::System {
     let mut system = sysinfo::System::new();
-    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        false,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
     system
+}
+
+fn own_start_time() -> io::Result<u64> {
+    static START: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if let Some(&start) = START.get() {
+        return Ok(start);
+    }
+    let our_pid = sysinfo::Pid::from_u32(std::process::id());
+    let mut system = sysinfo::System::new();
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::Some(&[our_pid]),
+        false,
+        sysinfo::ProcessRefreshKind::nothing(),
+    );
+    let start = system
+        .process(our_pid)
+        .ok_or_else(|| io::Error::other("cannot identify admission owner"))?
+        .start_time();
+    let _ = START.set(start);
+    Ok(start)
 }
 
 impl Reservation {
     pub(crate) fn acquire(activity: &str, timeout: Duration) -> io::Result<Self> {
-        Self::at(directory()?, activity, timeout, true)
+        Self::at_mode(directory()?, activity, timeout, true, false)
+    }
+
+    #[allow(dead_code)] // Used by the CLI binary (nice)
+    pub(crate) fn acquire_shared(activity: &str, timeout: Duration) -> io::Result<Self> {
+        Self::at_mode(directory()?, activity, timeout, true, true)
     }
 
     #[allow(dead_code)] // The CLI compiles this shared module independently.
@@ -69,16 +100,27 @@ impl Reservation {
         timeout: Duration,
         poll: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::at_controlled(directory()?, activity, timeout, true, poll)
+        Self::at_controlled(directory()?, activity, timeout, true, false, poll)
     }
 
+    #[cfg(test)]
     pub(crate) fn at(
         root: PathBuf,
         activity: &str,
         timeout: Duration,
         inherit: bool,
     ) -> io::Result<Self> {
-        Self::at_controlled(root, activity, timeout, inherit, &mut || Ok(()))
+        Self::at_mode(root, activity, timeout, inherit, false)
+    }
+
+    pub(crate) fn at_mode(
+        root: PathBuf,
+        activity: &str,
+        timeout: Duration,
+        inherit: bool,
+        shared: bool,
+    ) -> io::Result<Self> {
+        Self::at_controlled(root, activity, timeout, inherit, shared, &mut || Ok(()))
     }
 
     fn at_controlled(
@@ -86,6 +128,7 @@ impl Reservation {
         activity: &str,
         timeout: Duration,
         inherit: bool,
+        shared: bool,
         poll: &mut dyn FnMut() -> io::Result<()>,
     ) -> io::Result<Self> {
         poll()?;
@@ -135,6 +178,9 @@ impl Reservation {
                 });
             }
         }
+        // Resolve process identity before taking queue.lock so the filesystem
+        // mutex is only ever held for fast metadata transactions.
+        let start = own_start_time()?;
         // Declare the reservation before the control handle: on an early
         // return, the control lock must close before reservation cleanup tries
         // to take it. Normal completion and queue scans share that mutex.
@@ -160,17 +206,13 @@ impl Reservation {
         fs::write(&counter, sequence.to_string())?;
         let guard = open(&root.join(format!("{sequence}.guard")))?;
         FileExt::lock(&guard)?;
-        let system = process_table();
-        let start = system
-            .process(sysinfo::Pid::from_u32(std::process::id()))
-            .ok_or_else(|| io::Error::other("cannot identify admission owner"))?
-            .start_time();
         let mut record = Ticket {
             sequence,
             pid: std::process::id(),
             start,
             activity: activity.into(),
             running: false,
+            shared,
         };
         let record_path = root.join(format!("{sequence}.json"));
         fs::write(&record_path, serde_json::to_vec(&record)?)?;
@@ -213,7 +255,14 @@ impl Reservation {
                         )));
                     }
                     Err(fs4::TryLockError::WouldBlock) => {
-                        blocked = Some(ticket);
+                        // FIFO reader/writer admission:
+                        // - Exclusive reservations wait on any earlier live ticket.
+                        // - Shared reservations (e.g. `zenbench nice` builds) run
+                        //   concurrently with other shared tickets, but yield FIFO
+                        //   to any earlier exclusive benchmark ticket.
+                        if !shared || !ticket.shared {
+                            blocked = Some(ticket);
+                        }
                     }
                     Err(fs4::TryLockError::Error(e)) => return Err(e),
                 }
@@ -288,7 +337,7 @@ fn lock_controlled(
                 "admission control deadline expired",
             ));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -297,7 +346,7 @@ impl Drop for Reservation {
         if self.guard.is_some() && !self.retain {
             let cleanup = (|| -> io::Result<()> {
                 let control = open(&self.root.join("queue.lock"))?;
-                lock_until(&control, Instant::now(), Duration::from_secs(5))?;
+                lock_until(&control, Instant::now(), Duration::from_secs(60))?;
                 // Windows rejects opening delete-pending files with AccessDenied.
                 // Serialize deletion with admission's record/guard scan, rather
                 // than interpreting that error as permission to start work.
@@ -464,12 +513,100 @@ mod tests {
                 start: 0,
                 activity: "dead waiter".into(),
                 running: false,
+                shared: false,
             })
             .unwrap(),
         )
         .unwrap();
         drop(Reservation::at(root.clone(), "benchmark", Duration::ZERO, false).unwrap());
         assert!(!root.join("1.json").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_reservations_run_concurrently_and_yield_fifo_to_exclusive() {
+        let root = root("shared-rw");
+        let build1 =
+            Reservation::at_mode(root.clone(), "build1", Duration::ZERO, false, true).unwrap();
+        let build2 =
+            Reservation::at_mode(root.clone(), "build2", Duration::ZERO, false, true).unwrap();
+
+        // Exclusive benchmark queues behind both running shared builds.
+        let (bench_tx, bench_rx) = std::sync::mpsc::channel();
+        let (bench_done_tx, bench_done_rx) = std::sync::mpsc::channel();
+        let dir = root.clone();
+        let bench_handle = std::thread::spawn(move || {
+            let res = Reservation::at_mode(dir, "benchmark", Duration::from_secs(10), false, false)
+                .unwrap();
+            bench_tx.send(()).unwrap();
+            bench_done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            drop(res);
+        });
+        let wait_start = Instant::now();
+        while !root.join("3.json").exists() {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(bench_rx.try_recv().is_err());
+
+        // A new shared build queued AFTER the exclusive benchmark yields FIFO.
+        let (build3_tx, build3_rx) = std::sync::mpsc::channel();
+        let dir2 = root.clone();
+        let build3_handle = std::thread::spawn(move || {
+            let _res =
+                Reservation::at_mode(dir2, "build3", Duration::from_secs(10), false, true).unwrap();
+            build3_tx.send(()).unwrap();
+        });
+        let wait_start = Instant::now();
+        while !root.join("4.json").exists() {
+            assert!(wait_start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(build3_rx.try_recv().is_err());
+
+        // Dropping both initial builds admits the exclusive benchmark, NOT build3.
+        drop(build1);
+        drop(build2);
+        bench_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            build3_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "shared waiter behind exclusive benchmark must wait"
+        );
+
+        // Releasing the exclusive benchmark admits build3.
+        bench_done_tx.send(()).unwrap();
+        build3_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        bench_handle.join().unwrap();
+        build3_handle.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn high_concurrency_threads_never_orphan_reservations() {
+        let root = root("stress");
+        let handles: Vec<_> = (0..24)
+            .map(|i| {
+                let dir = root.clone();
+                std::thread::spawn(move || {
+                    let _res = Reservation::at(
+                        dir,
+                        &format!("worker-{i}"),
+                        Duration::from_secs(15),
+                        false,
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let leftover: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("json"))
+            .collect();
+        assert!(leftover.is_empty(), "leftover tickets: {leftover:?}");
         fs::remove_dir_all(root).unwrap();
     }
 }
