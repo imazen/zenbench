@@ -76,6 +76,24 @@ fn contended_helper() {
     }
 }
 
+fn wrapped_command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
+    if let Some(runner) = std::env::var_os("ZENBENCH_AFFINITY_TEST_RUNNER") {
+        let mut c = Command::new(runner);
+        c.arg(exe);
+        c
+    } else {
+        Command::new(exe)
+    }
+}
+
+#[cfg(feature = "cli")]
+fn append_target_exe(cmd: &mut Command, exe: impl AsRef<std::ffi::OsStr>) {
+    if let Some(runner) = std::env::var_os("ZENBENCH_AFFINITY_TEST_RUNNER") {
+        cmd.arg(runner);
+    }
+    cmd.arg(exe);
+}
+
 fn fresh_temp_dir(prefix: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "{prefix}-{}-{}",
@@ -99,7 +117,7 @@ fn unwritable_home_falls_back_cleanly_for_native_and_cli() {
     let save_path = dir.join("result.json");
     let exe = std::env::current_exe().unwrap();
 
-    let out = Command::new(&exe)
+    let out = wrapped_command(&exe)
         .args(["--exact", "contended_helper", "--nocapture"])
         .env("ZENBENCH_CONTENDED_INFORMATIVE_SAVE", &save_path)
         .env("HOME", &fake_home_file)
@@ -123,10 +141,10 @@ fn unwritable_home_falls_back_cleanly_for_native_and_cli() {
     {
         let marker = dir.join("nice-ok.txt");
         let zb = env!("CARGO_BIN_EXE_zenbench");
-        let mut cmd = Command::new(zb);
-        cmd.args(["nice", "--wait", "15", "--"])
-            .arg(&exe)
-            .args(["--exact", "contended_helper", "--nocapture"])
+        let mut cmd = wrapped_command(zb);
+        cmd.args(["nice", "--wait", "15", "--"]);
+        append_target_exe(&mut cmd, &exe);
+        cmd.args(["--exact", "contended_helper", "--nocapture"])
             .env("ZENBENCH_CONTENDED_BARRIER_WRITE", &marker)
             .env("HOME", &fake_home_file)
             .env_remove("XDG_CACHE_HOME")
@@ -158,7 +176,7 @@ fn informative_gate_completes_under_contention_and_flags_unreliable() {
     let save_path = dir.join("result.json");
     let exe = std::env::current_exe().unwrap();
 
-    let mut hog = Command::new(&exe)
+    let mut hog = wrapped_command(&exe)
         .args(["--exact", "contended_helper", "--nocapture"])
         .env("ZENBENCH_CONTENDED_HOG", "1")
         .spawn()
@@ -166,7 +184,7 @@ fn informative_gate_completes_under_contention_and_flags_unreliable() {
     std::thread::sleep(Duration::from_millis(350));
 
     let started = Instant::now();
-    let out = Command::new(&exe)
+    let out = wrapped_command(&exe)
         .args(["--exact", "contended_helper", "--nocapture"])
         .env("ZENBENCH_CONTENDED_INFORMATIVE_SAVE", &save_path)
         .env("ZENBENCH_COORDINATION_DIR", dir.join("queue"))
@@ -217,10 +235,10 @@ fn concurrent_nice_cli_jobs_overlap_and_yield_fifo_to_exclusive_bench() {
     let zb = env!("CARGO_BIN_EXE_zenbench");
 
     let spawn_nice = |write_m: &std::path::Path| {
-        Command::new(zb)
-            .args(["nice", "--wait", "20", "--"])
-            .arg(&exe)
-            .args(["--exact", "contended_helper", "--nocapture"])
+        let mut cmd = wrapped_command(zb);
+        cmd.args(["nice", "--wait", "20", "--"]);
+        append_target_exe(&mut cmd, &exe);
+        cmd.args(["--exact", "contended_helper", "--nocapture"])
             .env("ZENBENCH_COORDINATION_DIR", &queue)
             .env_remove("ZENBENCH_COORDINATION_LEASE")
             .env_remove("XDG_RUNTIME_DIR")
@@ -251,7 +269,7 @@ fn concurrent_nice_cli_jobs_overlap_and_yield_fifo_to_exclusive_bench() {
 
     // Launch an exclusive native benchmark against the same queue while both
     // shared `nice` jobs are still active: it must wait until they finish.
-    let bench = Command::new(&exe)
+    let bench = wrapped_command(&exe)
         .args(["--exact", "contended_helper", "--nocapture"])
         .env("ZENBENCH_CONTENDED_EXCLUSIVE_MARKER", &bench_ran)
         .env("ZENBENCH_COORDINATION_DIR", &queue)

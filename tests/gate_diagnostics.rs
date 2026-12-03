@@ -39,6 +39,16 @@ fn competing_child_diagnostics_helper() {
     }
 }
 
+fn wrapped_command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
+    if let Some(runner) = std::env::var_os("ZENBENCH_AFFINITY_TEST_RUNNER") {
+        let mut c = Command::new(runner);
+        c.arg(exe);
+        c
+    } else {
+        Command::new(exe)
+    }
+}
+
 #[test]
 fn competing_child_is_retained_in_archive_after_child_exits() {
     let exe = std::env::current_exe().unwrap();
@@ -55,7 +65,7 @@ fn competing_child_is_retained_in_archive_after_child_exits() {
 
     // 1. Spawn a real competing child process (not a descendant of the benchmark
     //    runner process, so the benchmark runner treats it as foreign load).
-    let mut hog = Command::new(&exe)
+    let mut hog = wrapped_command(&exe)
         .args([
             "--exact",
             "competing_child_diagnostics_helper",
@@ -72,7 +82,7 @@ fn competing_child_is_retained_in_archive_after_child_exits() {
 
     // 2. Run a separate native zenbench process with ZENBENCH_GATE_DIAGNOSTICS=1
     //    and a dedicated coordination dir so tests don't collide.
-    let runner_out = Command::new(&exe)
+    let runner_out = wrapped_command(&exe)
         .args([
             "--exact",
             "competing_child_diagnostics_helper",
