@@ -836,7 +836,7 @@ impl CpuSession {
         #[cfg(target_os = "windows")]
         let mut process_cpus = PROCESS_CPUS
             .lock()
-            .map_err(|_| "CPU policy mutex poisoned")?;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let topology = detect_cpu_topology();
         #[cfg(target_os = "windows")]
         if policy != CpuPolicy::Unrestricted {

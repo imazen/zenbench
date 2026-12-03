@@ -2,7 +2,7 @@
 use crate::platform::{ProcessEvidence, SystemMonitor, SystemState};
 use std::collections::VecDeque;
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, PoisonError,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -128,10 +128,11 @@ impl Monitor {
                     let wait = monitor.time_until_next_cpu_refresh();
                     if !wait.is_zero() {
                         let (lock, cvar) = &*target;
-                        let guard = lock.lock().unwrap();
-                        let _ = cvar.wait_timeout_while(guard, wait, |_| {
-                            !done.load(Ordering::Acquire)
-                        });
+                        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                        drop(
+                            cvar.wait_timeout_while(guard, wait, |_| !done.load(Ordering::Acquire))
+                                .unwrap_or_else(PoisonError::into_inner),
+                        );
                         if done.load(Ordering::Acquire) {
                             break;
                         }
@@ -139,7 +140,7 @@ impl Monitor {
                     let (snapshot, processes) = monitor.snapshot_with_process_evidence();
                     {
                         let (lock, cvar) = &*target;
-                        let mut guard = lock.lock().unwrap();
+                        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
                         guard.push(Instant::now(), snapshot, processes.map(Arc::new));
                         cvar.notify_all();
                     }
@@ -192,7 +193,7 @@ impl Monitor {
         processes: Option<Arc<ProcessEvidence>>,
     ) -> u64 {
         let (lock, cvar) = &*self.state;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         let seq = guard.push(observed_at, snapshot, processes);
         cvar.notify_all();
         seq
@@ -205,7 +206,7 @@ impl Monitor {
     }
 
     pub(crate) fn latest_with_seq(&self) -> Option<(SequencedObservation, Duration)> {
-        let guard = self.state.0.lock().ok()?;
+        let guard = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
         let obs = guard.latest.as_ref()?;
         let age = obs.observed_at.elapsed();
         (age <= Duration::from_secs(1)).then(|| (obs.clone(), age))
@@ -213,9 +214,7 @@ impl Monitor {
 
     /// Return all retained observations completed strictly after `after_seq`.
     pub(crate) fn observations_since(&self, after_seq: u64) -> Vec<SequencedObservation> {
-        let Ok(guard) = self.state.0.lock() else {
-            return Vec::new();
-        };
+        let guard = self.state.0.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .history
             .iter()
@@ -235,7 +234,7 @@ impl Monitor {
     ) -> Option<SequencedObservation> {
         let deadline = Instant::now() + timeout;
         let (lock, cvar) = &*self.state;
-        let mut guard = lock.lock().ok()?;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(obs) = guard.latest.as_ref() {
                 if obs.observed_at >= after_time {
@@ -249,7 +248,9 @@ impl Monitor {
             if remaining.is_zero() {
                 return None;
             }
-            let (new_guard, wait_res) = cvar.wait_timeout(guard, remaining).ok()?;
+            let (new_guard, wait_res) = cvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
             guard = new_guard;
             if wait_res.timed_out() {
                 return guard
@@ -269,7 +270,7 @@ impl Drop for Monitor {
         if let Some(worker) = self
             .worker
             .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
         {
             let _ = worker.join();
@@ -288,7 +289,7 @@ mod tests {
             .state
             .0
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .latest
             .as_ref()
             .unwrap()
@@ -302,7 +303,7 @@ mod tests {
         monitor
             .worker
             .get_mut()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .take()
             .unwrap()
             .join()
@@ -311,7 +312,7 @@ mod tests {
             .state
             .0
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .latest
             .as_mut()
             .unwrap()
@@ -320,6 +321,37 @@ mod tests {
             monitor.latest().is_none(),
             "stale observations must be unknown"
         );
+    }
+
+    #[test]
+    fn poisoned_observation_lock_preserves_history() {
+        let state = SystemState {
+            cpu_load: 0.0,
+            available_ram_bytes: 4096,
+            total_ram_bytes: 8192,
+            cpu_temp_c: None,
+            heavy_process_count: 0,
+        };
+        let monitor = Monitor::synthetic(state.clone());
+        let last = monitor.observations_since(0)[0].clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = monitor
+                .state
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            panic!("interrupt an observation reader");
+        }));
+        assert!(result.is_err());
+        assert!(monitor.state.0.is_poisoned());
+
+        assert_eq!(monitor.observations_since(0)[0].seq, last.seq);
+        let next = monitor.push_synthetic(last.observed_at, state);
+        assert_eq!(next, last.seq + 1);
+        let waited = monitor
+            .wait_for_observation_after(last.observed_at, Duration::ZERO)
+            .unwrap();
+        assert_eq!(waited.seq, next);
     }
 
     #[test]

@@ -25,7 +25,7 @@ fn group_pins_workers_and_restores_between_groups() {
             g.bench("single", move |b| {
                 records
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(("single", current_thread_affinity().unwrap()));
                 b.iter(|| std::hint::black_box(42));
             });
@@ -33,7 +33,7 @@ fn group_pins_workers_and_restores_between_groups() {
             g.bench_parallel("parallel", 2, move |b, _| {
                 records
                     .lock()
-                    .unwrap()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(("parallel", current_thread_affinity().unwrap()));
                 b.iter(|| std::hint::black_box(42));
             });
@@ -45,10 +45,12 @@ fn group_pins_workers_and_restores_between_groups() {
                 move |b, shared, _| {
                     records
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .push(("contended", current_thread_affinity().unwrap()));
                     b.iter(|| {
-                        *shared.lock().unwrap() += 1;
+                        *shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
                     });
                 },
             );
@@ -70,7 +72,9 @@ fn group_pins_workers_and_restores_between_groups() {
     });
     assert_eq!(result.comparisons.len(), 2);
     assert_eq!(current_thread_affinity().unwrap(), before);
-    let masks = masks.lock().unwrap();
+    let masks = masks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for kind in ["single", "parallel", "contended"] {
         // Warmup + estimation + measured rounds all invoke the same pinned scope.
         let observations: Vec<_> = masks.iter().filter(|(name, _)| *name == kind).collect();

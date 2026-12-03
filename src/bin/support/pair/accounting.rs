@@ -290,7 +290,10 @@ impl Scope {
         let owned_before = self.usage_usec()?;
         let t_before = Instant::now();
         let host_frac = {
-            let mut sys = self.sys.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sys = self
+                .sys
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sys.refresh_cpu_usage();
             let cpus = sys.cpus();
             if cpus.is_empty() {

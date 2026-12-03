@@ -1,7 +1,7 @@
 #![doc = include_str!("../docs/cpu-pinning.md")]
 #![doc = include_str!("../docs/process-affinity.md")]
 
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 use sysinfo::System;
 
@@ -161,7 +161,10 @@ impl SystemMonitor {
     }
 
     pub(crate) fn time_until_next_cpu_refresh(&self) -> std::time::Duration {
-        let last = *self.last_cpu_refresh.lock().unwrap();
+        let last = *self
+            .last_cpu_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(last.elapsed())
     }
 
@@ -174,18 +177,36 @@ impl SystemMonitor {
         workers: &[u32],
         retain_processes: bool,
     ) -> (SystemState, Option<ProcessEvidence>) {
-        let previous_refresh;
-        let since_last_refresh = {
-            let last = *self.last_cpu_refresh.lock().unwrap();
-            previous_refresh = last;
-            let since = last.elapsed();
-            if since < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
-                std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL - since);
+        let mut previous_refresh = *self
+            .last_cpu_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut since_last_refresh = previous_refresh.elapsed();
+        if since_last_refresh < sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
+            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL - since_last_refresh);
+        }
+        let mut refresh_started = Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut restarted = false;
+        let mut sys = match self.sys.lock() {
+            Ok(sys) => sys,
+            Err(poisoned) => {
+                // A refresh may have advanced only some CPU counters. Start a
+                // new interval before using the counters for admission.
+                let mut sys = poisoned.into_inner();
+                *sys = System::new_with_specifics(Self::refresh_kind());
+                previous_refresh = Instant::now();
+                std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+                since_last_refresh = previous_refresh.elapsed();
+                refresh_started = Instant::now();
+                #[cfg(target_os = "macos")]
+                {
+                    restarted = true;
+                }
+                self.sys.clear_poison();
+                sys
             }
-            since
         };
-        let refresh_started = Instant::now();
-        let mut sys = self.sys.lock().unwrap();
         sys.refresh_cpu_usage();
         let cpu_refresh_elapsed = refresh_started.elapsed();
         let global_agg_before_procs = f64::from(sys.global_cpu_usage());
@@ -202,7 +223,10 @@ impl SystemMonitor {
         let process_sample_at = Instant::now();
         let procs_refresh_elapsed = procs_started.elapsed();
         let refresh_finished = Instant::now();
-        *self.last_cpu_refresh.lock().unwrap() = refresh_finished;
+        *self
+            .last_cpu_refresh
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = refresh_finished;
         let system_refresh_elapsed = refresh_started.elapsed();
         let global_agg_after_procs = f64::from(sys.global_cpu_usage());
 
@@ -222,7 +246,16 @@ impl SystemMonitor {
         let components_started = Instant::now();
         #[cfg(not(target_os = "windows"))]
         let cpu_temp_c = {
-            let mut guard = self.components.lock().unwrap();
+            let mut guard = match self.components.lock() {
+                Ok(components) => components,
+                Err(poisoned) => {
+                    let mut guard = poisoned.into_inner();
+                    let components = sysinfo::Components::new_with_refreshed_list();
+                    *guard = read_cpu_temp(&components).is_some().then_some(components);
+                    self.components.clear_poison();
+                    guard
+                }
+            };
             if let Some(components) = guard.as_mut() {
                 for component in components.list_mut() {
                     if is_cpu_temp_label(component.label()) {
@@ -277,12 +310,22 @@ impl SystemMonitor {
         // foreign processes, and retain foreign thread CPU in global load.
         let user_tasks = process_task_pids(&sys);
         #[cfg(target_os = "macos")]
-        let process_rates = self.cpu_counters.lock().unwrap().refresh(
-            process_sample_at,
-            sys.processes()
+        let process_rates = {
+            let mut counters = self
+                .cpu_counters
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let observations = sys
+                .processes()
                 .values()
-                .map(|p| (p.pid(), p.start_time(), p.accumulated_cpu_time())),
-        );
+                .map(|p| (p.pid(), p.start_time(), p.accumulated_cpu_time()));
+            if restarted {
+                *counters = cpu_counters::CpuCounters::new(process_sample_at, observations);
+                Default::default()
+            } else {
+                counters.refresh(process_sample_at, observations)
+            }
+        };
         let global_cpu_fraction = cpu_load;
         let process_percent = |p: &sysinfo::Process| {
             #[cfg(target_os = "macos")]

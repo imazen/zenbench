@@ -92,11 +92,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 actual, expected,
                                 "benchmark code widened the process CPU boundary"
                             );
-                            process_proof.lock().unwrap().push(serde_json::json!({
-                                "requested_cpus": initial_process,
-                                "request_result": mutation.map_err(|e| e.to_string()),
-                                "actual_cpus": actual,
-                            }));
+                            process_proof
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(serde_json::json!({
+                                    "requested_cpus": initial_process,
+                                    "request_result": mutation.map_err(|e| e.to_string()),
+                                    "actual_cpus": actual,
+                                }));
                             let masks = pool.broadcast(|_| {
                                 // Deliberately try widening after process restriction.
                                 let _ = affinity::set_thread_affinity(&initial_process);
@@ -111,7 +114,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 mask
                             });
-                            proof.lock().unwrap().push(masks);
+                            proof
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .push(masks);
                             if kind == "integer" && name == "identical-a" {
                                 // Independent Windows QPC via Instant, without
                                 // Bencher batching, compensation, or TSC conversion.
@@ -122,7 +128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     reference
                                         .lock()
-                                        .unwrap()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                                         .push(start.elapsed().as_nanos() as f64 / 1000.0);
                                 }
                             }
@@ -155,10 +161,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         serde_json::json!({
             "precise_timing_enabled": cfg!(feature = "precise-timing"),
-            "reference_integer_qpc_ns": *reference.lock().unwrap(),
+            "reference_integer_qpc_ns": *reference.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
             "initial_workers": initial_workers,
-            "worker_masks": *proof.lock().unwrap(),
-            "process_widen_attempts": *process_proof.lock().unwrap(),
+            "worker_masks": *proof.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            "process_widen_attempts": *process_proof.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
             "process_after": process_after,
             "result": result,
         })

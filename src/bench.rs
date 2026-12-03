@@ -389,7 +389,7 @@ impl BenchGroup {
     /// group.bench_contended("mutex_map", 8,
     ///     || Arc::new(Mutex::new(HashMap::new())),
     ///     |b, shared, thread_id| {
-    ///         b.iter(|| { shared.lock().unwrap().insert(thread_id, 42); })
+    ///         b.iter(|| { shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(thread_id, 42); })
     ///     },
     /// );
     /// # }

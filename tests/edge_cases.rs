@@ -354,7 +354,9 @@ fn bench_contended_zero_threads_becomes_one() {
                 || Mutex::new(0u64),
                 |b, shared, _tid| {
                     b.iter(|| {
-                        *shared.lock().unwrap() += 1;
+                        *shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
                     })
                 },
             );
