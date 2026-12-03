@@ -3,7 +3,6 @@
 //! (paired arms) or log latencies (separate baseline/candidate populations).
 use crate::{BenchmarkMode, SuiteResult, Summary};
 use serde::{Deserialize, Serialize};
-use statrs::distribution::{ContinuousCDF, StudentsT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -320,9 +319,7 @@ fn interval(
     floor: f64,
 ) -> Option<(f64, f64, f64)> {
     let alpha = (1.0 - confidence) / family.max(1) as f64;
-    let critical = StudentsT::new(0.0, 1.0, df)
-        .ok()?
-        .inverse_cdf(1.0 - alpha / 2.0);
+    let critical = crate::student_t::inverse_cdf(df, 1.0 - alpha / 2.0)?;
     if !critical.is_finite()
         || !mean.is_finite()
         || !se.is_finite()

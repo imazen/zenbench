@@ -10,6 +10,9 @@ mod coordination;
 #[allow(dead_code)]
 #[path = "../paths.rs"]
 mod paths;
+#[allow(dead_code)]
+#[path = "../student_t.rs"]
+mod student_t;
 mod support {
     pub(super) mod fleet;
     pub(super) mod fleet_report;

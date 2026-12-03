@@ -1,6 +1,9 @@
 #[allow(dead_code)]
 #[path = "../src/bin/support/pair/interval.rs"]
 mod interval;
+#[allow(dead_code)]
+#[path = "../src/student_t.rs"]
+mod student_t;
 mod tests {
     use super::interval::*;
     use serde_json::Value;
