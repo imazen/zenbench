@@ -246,7 +246,7 @@ impl Plan {
             return Err("wall metric requires expected=1 and unit=ns".into());
         }
         if let Extract::Regex { pattern, capture } = &self.metric.extract {
-            let re = regex::Regex::new(pattern).map_err(|e| e.to_string())?;
+            let re = regex_lite::Regex::new(pattern).map_err(|e| e.to_string())?;
             if *capture >= re.captures_len() {
                 return Err("regex capture index is absent".into());
             }

@@ -1,6 +1,5 @@
 //! Fixed experiment inference. Internal repetitions never become independent rows.
 use serde_json::{Value, json};
-use statrs::distribution::{ContinuousCDF, StudentsT};
 
 pub(super) fn mean(values: &[f64]) -> f64 {
     let origin = values.first().copied().unwrap_or(0.0);
@@ -58,9 +57,8 @@ pub(super) fn interval(
     let avg = mean(&logs);
     let n = logs.len() as f64;
     let sd = (logs.iter().map(|x| (x - avg).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
-    let critical = StudentsT::new(0.0, 1.0, n - 1.0)
-        .ok()?
-        .inverse_cdf(1.0 - (1.0 - confidence) / (2.0 * family as f64));
+    let critical =
+        crate::student_t::inverse_cdf(n - 1.0, 1.0 - (1.0 - confidence) / (2.0 * family as f64))?;
     // Exact extremal log ratios when each invocation lies in [x-r, x+r].
     // Add systematic error to statistical uncertainty, never take their max.
     let lower_error = mean(

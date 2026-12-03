@@ -36,7 +36,7 @@ pub(super) fn extract(metric: &Metric, stdout: &str, wall_ns: f64) -> Result<Vec
             }
         }
         Extract::Regex { pattern, capture } => {
-            let re = regex::Regex::new(pattern).map_err(|e| e.to_string())?;
+            let re = regex_lite::Regex::new(pattern).map_err(|e| e.to_string())?;
             for record in re.captures_iter(stdout) {
                 values.push(number(
                     record

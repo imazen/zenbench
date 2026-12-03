@@ -55,6 +55,7 @@ mod report;
 mod results;
 mod stats;
 mod storage;
+mod student_t;
 #[cfg(feature = "precise-timing")]
 mod timing;
 #[cfg(feature = "wasm")]
