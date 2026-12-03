@@ -167,5 +167,24 @@ mod tests {
         assert!((slope - 2.0).abs() < 1e-12);
         assert!(residuals.iter().all(|r| r.abs() < 1e-12));
         assert!(line(&[(1.0, 7.0), (1.0, 8.0)]).is_none());
+
+        // Independent exact-rational non-collinear OLS oracle:
+        // x = [1, 2, 4, 8], y = [12, 19, 31, 59]
+        // mean_x = 15/4, mean_y = 121/4, Sxx = 115/4, Sxy = 769/4
+        // slope = 769/115, intercept = 119/23.
+        let pts = [(1.0, 12.0), (2.0, 19.0), (4.0, 31.0), (8.0, 59.0)];
+        let (intercept, slope, residuals) = line(&pts).unwrap();
+        let expected_slope = 769.0 / 115.0;
+        let expected_intercept = 119.0 / 23.0;
+        assert!((slope - expected_slope).abs() < 1e-12);
+        assert!((intercept - expected_intercept).abs() < 1e-12);
+        let residual_sum: f64 = residuals.iter().sum();
+        let x_dot_residual: f64 = pts.iter().zip(&residuals).map(|((x, _), r)| x * r).sum();
+        assert!(residual_sum.abs() < 1e-12);
+        assert!(x_dot_residual.abs() < 1e-12);
+        for ((x, y), r) in pts.iter().zip(&residuals) {
+            let expected_r = y - (expected_intercept + expected_slope * x);
+            assert!((r - expected_r).abs() < 1e-12);
+        }
     }
 }

@@ -24,6 +24,7 @@ concurrency:
 jobs:
   lint:
     name: Lint & Format
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -44,6 +45,7 @@ jobs:
 
   api-compatibility:
     name: Published API compatibility
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -51,11 +53,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install API compatibility checker
         run: cargo install cargo-semver-checks --locked --version 0.51.0
-      - name: Compare against published 0.1.10
-        run: cargo semver-checks check-release --baseline-version 0.1.10 --default-features --features async,cpu-time,criterion-compat,charts --current-features heap-profiling
+      - name: Compare against published 0.1.11
+        run: cargo semver-checks check-release --baseline-version 0.1.11 --default-features --features async,cpu-time,criterion-compat,charts,heap-profiling
 
   test:
     name: Test (${{ matrix.name }})
+    if: github.repository_owner == 'imazen'
     needs: lint
     strategy:
       fail-fast: false
@@ -98,6 +101,7 @@ jobs:
 
   cross:
     name: Cross (${{ matrix.target }})
+    if: github.repository_owner == 'imazen'
     needs: lint
     runs-on: ubuntu-latest
     env:
@@ -122,6 +126,7 @@ jobs:
 
   coverage:
     name: Coverage
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -136,6 +141,7 @@ jobs:
 
   msrv:
     name: MSRV (1.85)
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -147,8 +153,8 @@ jobs:
         run: cargo check
       - name: Check MSRV compiles (no default features)
         run: cargo check --no-default-features
-      # Every feature except charts (1.88) and wasm (1.97) claims 1.85
-      # in the README features table; all targets covers tests and benches.
+      # Every feature except charts (1.88) and wasm (1.97) supports MSRV 1.85;
+      # --all-targets covers tests, examples, and benches.
       - name: Check MSRV compiles (all 1.85 features, all targets)
         run: cargo check --all-targets --features async,cpu-time,criterion-compat
       - name: Check Windows MSRV compiles (all 1.85 features, all targets)

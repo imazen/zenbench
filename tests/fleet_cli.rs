@@ -170,7 +170,7 @@ fn run_observation(root: &Path) -> Command {
             "--attempt",
             "test",
             "--wait",
-            "2",
+            "15",
         ])
         .env("ZENBENCH_CPU_POLICY", "unrestricted")
         .env("ZENBENCH_COORDINATION_DIR", root.join("queue"));

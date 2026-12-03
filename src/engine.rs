@@ -581,6 +581,14 @@ fn run_comparison_group(
     // boundary keeps the observer inside the launch mask even when the
     // boundary is wider (e.g. taskset inside a larger cpuset).
     let original_mask = platform::current_thread_affinity().ok();
+    let measured_cpus = cores.map(|c| c.to_vec()).or_else(|| {
+        if !cpu_session.placement.effective_cpus.is_empty() {
+            Some(cpu_session.placement.effective_cpus.clone())
+        } else {
+            original_mask.clone()
+        }
+    });
+    gate.set_measurement_cpus(measured_cpus);
     let observer = cpu_session
         .placement
         .select_observer(original_mask.as_deref(), cores);

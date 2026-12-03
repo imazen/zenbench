@@ -10,11 +10,12 @@ keywords = ["benchmark", "performance", "profiling", "testing"]
 categories = ["development-tools", "development-tools::profiling"]
 readme = "README.crates.md"
 exclude = [
-  "CLAUDE.md", "CONTEXT-HANDOFF.md", "FEEDBACK.md",
+  "CLAUDE.md", "CONTEXT-HANDOFF.md", "FEEDBACK.md", "AGENTS.md",
+  "METHODOLOGY.md", "MIGRATION.md", "REGRESSION-TESTING.md", "README.md",
   ".claude/", ".superwork/", ".zenbench/", ".gitignore",
   "copter-report/", ".github/", "Cross.toml", "justfile",
   "Cargo.toml.original.txt", "fuzz/",
-  "benches/", "tests/",
+  "benches/", "benchmarks/", "examples/", "tests/", "tools/", "apidoc/",
   "docs/*", "!docs/benchmarking.md", "!docs/cpu-pinning.md",
   "!docs/process-affinity.md", "site/",
   "CHART-GALLERY.md",

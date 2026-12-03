@@ -113,6 +113,32 @@ exits. Within-process comparisons alone cannot authorize baseline promotion.
 [API reference](https://docs.rs/zenbench) ·
 [Example HTML report](https://imazen.github.io/zenbench/example-report.html)
 
+## Security and trust model
+
+`zenbench` is a local developer and CI benchmarking tool, **not a sandbox**:
+
+- **Arbitrary command execution:** `zenbench pair`, `zenbench fleet-run`,
+  `zenbench nice`, and the optional `zenbench-mcp` server execute commands with
+  the caller's full OS privileges. Treat JSON plans, fleet bundles, and MCP
+  clients as trusted code — never run untrusted plans or expose `zenbench-mcp`
+  to untrusted callers.
+- **No privilege escalation:** `zenbench` never elevates privileges (`sudo`,
+  UAC, setuid) and does not isolate benchmarked code. Run unprivileged whenever
+  possible; running as `root` or Administrator runs every benchmark, checker
+  script, and plan command with elevated privileges.
+- **Coordination and lock directories are local trust boundaries:** By default,
+  admission and lock files live in a private per-user directory (`0700` on
+  Unix, falling back to a user-scoped temp directory when `HOME` is unset or
+  read-only). For multi-account coordination via `ZENBENCH_COORDINATION_DIR`,
+  use an admin-created group-only local directory (`0770`) — never a
+  world-writable `/tmp` directory or network filesystem.
+- **Secrets and diagnostics:** `zenbench pair` retains explicit `env`
+  overrides, `record_env`, stdout/stderr, and declared artifacts — keep secrets
+  out of plans and scrub logs before publishing. Opt-in
+  `ZENBENCH_GATE_DIAGNOSTICS=1` records foreign process PIDs, start times,
+  sanitized basenames, and Linux allowed CPU sets (never args, env, or paths);
+  review saved archives before sharing from multi-user machines.
+
 ## License
 
 MIT OR Apache-2.0

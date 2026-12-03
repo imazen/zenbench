@@ -17,6 +17,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.repository_owner == 'imazen'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -40,6 +41,7 @@ jobs:
           path: site/public
 
   deploy:
+    if: github.repository_owner == 'imazen'
     needs: build
     runs-on: ubuntu-latest
     environment:

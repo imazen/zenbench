@@ -371,16 +371,76 @@ impl SystemMonitor {
         }
 
         let evidence = retain_processes.then(|| {
-            ProcessEvidence::capture(
-                refresh_finished.duration_since(previous_refresh),
-                sys.processes().values().filter_map(|p| {
+            struct CapturedOffender {
+                pid: u32,
+                start_unix_seconds: u64,
+                name: std::ffi::OsString,
+                cpu_percent: f64,
+                cpus_allowed: Option<Vec<usize>>,
+            }
+            let mut offenders: Vec<CapturedOffender> = sys
+                .processes()
+                .values()
+                .filter_map(|p| {
                     let pct = process_percent(p);
                     (!owned.contains(&p.pid())
                         && !user_tasks.contains(&p.pid())
                         && pct.is_finite()
                         && pct > 0.0)
-                        .then(|| (p.pid().as_u32(), p.start_time(), p.name(), pct))
+                        .then(|| CapturedOffender {
+                            pid: p.pid().as_u32(),
+                            start_unix_seconds: p.start_time(),
+                            name: p.name().to_os_string(),
+                            cpu_percent: pct,
+                            cpus_allowed: None,
+                        })
+                })
+                .collect();
+            offenders.sort_unstable_by(|a, b| {
+                b.cpu_percent
+                    .total_cmp(&a.cpu_percent)
+                    .then_with(|| a.pid.cmp(&b.pid))
+            });
+            let truncated = offenders.len() > 8;
+            offenders.truncate(8);
+            #[cfg(target_os = "linux")]
+            {
+                let mut candidate_masks: Vec<Option<Vec<usize>>> = offenders
+                    .iter()
+                    .map(|o| read_linux_cpus_allowed(o.pid))
+                    .collect();
+                let pids: Vec<sysinfo::Pid> = offenders
+                    .iter()
+                    .map(|o| sysinfo::Pid::from_u32(o.pid))
+                    .collect();
+                if !pids.is_empty() {
+                    sys.refresh_processes_specifics(
+                        sysinfo::ProcessesToUpdate::Some(&pids),
+                        true,
+                        sysinfo::ProcessRefreshKind::nothing(),
+                    );
+                    for (entry, mask) in offenders.iter_mut().zip(candidate_masks.drain(..)) {
+                        let same_process = sys
+                            .process(sysinfo::Pid::from_u32(entry.pid))
+                            .is_some_and(|p| p.start_time() == entry.start_unix_seconds);
+                        if same_process {
+                            entry.cpus_allowed = mask;
+                        }
+                    }
+                }
+            }
+            ProcessEvidence::from_sorted_bounded(
+                refresh_finished.duration_since(previous_refresh),
+                offenders.iter().map(|o| {
+                    (
+                        o.pid,
+                        o.start_unix_seconds,
+                        o.name.as_os_str(),
+                        o.cpu_percent,
+                        o.cpus_allowed.clone(),
+                    )
                 }),
+                truncated,
             )
         });
         (
@@ -399,37 +459,79 @@ impl SystemMonitor {
 #[derive(Clone, serde::Serialize)]
 pub(crate) struct ProcessEvidence {
     pub(crate) observed_unix_ns: u128,
-    interval_ns: u128,
-    processes: Vec<ObservedProcess>,
-    truncated: bool,
+    pub(crate) interval_ns: u128,
+    pub(crate) processes: Vec<ObservedProcess>,
+    pub(crate) truncated: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
-struct ObservedProcess {
-    pid: u32,
-    start_unix_seconds: u64,
-    name: String,
-    cpu_percent: f64,
+pub(crate) struct ObservedProcess {
+    pub(crate) pid: u32,
+    pub(crate) start_unix_seconds: u64,
+    pub(crate) name: String,
+    pub(crate) cpu_percent: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cpus_allowed: Option<Vec<usize>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((lo, hi)) = part.split_once('-') {
+            let lo: usize = lo.trim().parse().ok()?;
+            let hi: usize = hi.trim().parse().ok()?;
+            if lo > hi || hi - lo > 1024 {
+                return None;
+            }
+            for cpu in lo..=hi {
+                cpus.push(cpu);
+                if cpus.len() > 1024 {
+                    return None;
+                }
+            }
+        } else {
+            let cpu: usize = part.parse().ok()?;
+            cpus.push(cpu);
+            if cpus.len() > 1024 {
+                return None;
+            }
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    (!cpus.is_empty()).then_some(cpus)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_cpus_allowed(pid: u32) -> Option<Vec<usize>> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let list = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Cpus_allowed_list:"))?;
+    parse_cpu_list(list)
 }
 
 impl ProcessEvidence {
-    pub(crate) fn capture<'a>(
+    fn from_sorted_bounded<'a>(
         interval: std::time::Duration,
-        processes: impl Iterator<Item = (u32, u64, &'a std::ffi::OsStr, f64)>,
+        processes: impl Iterator<Item = (u32, u64, &'a std::ffi::OsStr, f64, Option<Vec<usize>>)>,
+        truncated: bool,
     ) -> Self {
-        let mut processes: Vec<_> = processes.collect();
-        processes.sort_unstable_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
         Self {
             observed_unix_ns: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos(),
             interval_ns: interval.as_nanos(),
-            truncated: processes.len() > 8,
+            truncated,
             processes: processes
-                .into_iter()
                 .take(8)
-                .map(|(pid, start, name, cpu_percent)| {
+                .map(|(pid, start, name, cpu_percent, cpus_allowed)| {
                     let name = name.to_string_lossy();
                     let basename = name.rsplit(['/', '\\']).next().unwrap_or_default();
                     ObservedProcess {
@@ -447,10 +549,64 @@ impl ProcessEvidence {
                             })
                             .collect(),
                         cpu_percent,
+                        cpus_allowed,
                     }
                 })
                 .collect(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture<'a>(
+        interval: std::time::Duration,
+        processes: impl Iterator<Item = (u32, u64, &'a std::ffi::OsStr, f64)>,
+    ) -> Self {
+        Self::capture_with_affinity(
+            interval,
+            processes.map(|(pid, start, name, pct)| (pid, start, name, pct, None)),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_with_affinity<'a>(
+        interval: std::time::Duration,
+        processes: impl Iterator<Item = (u32, u64, &'a std::ffi::OsStr, f64, Option<Vec<usize>>)>,
+    ) -> Self {
+        let mut processes: Vec<_> = processes.collect();
+        processes.sort_unstable_by(|a, b| b.3.total_cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        let truncated = processes.len() > 8;
+        Self::from_sorted_bounded(interval, processes.into_iter(), truncated)
+    }
+
+    /// Render a JSON window including per-offender CPU affinity overlap when
+    /// both `measurement_cpus` and an offender's `cpus_allowed` mask are known.
+    pub(crate) fn to_json(&self, measurement_cpus: Option<&[usize]>) -> serde_json::Value {
+        let processes: Vec<serde_json::Value> = self
+            .processes
+            .iter()
+            .map(|p| {
+                let affinity_overlap = match (measurement_cpus, p.cpus_allowed.as_deref()) {
+                    (Some(m), Some(o)) if !m.is_empty() && !o.is_empty() => {
+                        Some(o.iter().any(|cpu| m.contains(cpu)))
+                    }
+                    _ => None,
+                };
+                serde_json::json!({
+                    "pid": p.pid,
+                    "start_unix_seconds": p.start_unix_seconds,
+                    "name": p.name,
+                    "cpu_percent": p.cpu_percent,
+                    "cpus_allowed": p.cpus_allowed,
+                    "affinity_overlap": affinity_overlap,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "observed_unix_ns": self.observed_unix_ns,
+            "interval_ns": self.interval_ns,
+            "processes": processes,
+            "truncated": self.truncated,
+        })
     }
 }
 
@@ -516,6 +672,17 @@ mod owner_tests {
         assert_eq!(old["processes"][0]["name"], "first_line");
         assert_eq!(old["processes"][0]["start_unix_seconds"], 100);
         assert_eq!(new["processes"][0]["start_unix_seconds"], 200);
+    }
+
+    #[test]
+    fn parse_cpu_list_handles_ranges_and_rejects_malformed() {
+        assert_eq!(
+            super::parse_cpu_list("0-3,8,10-11\n"),
+            Some(vec![0, 1, 2, 3, 8, 10, 11])
+        );
+        assert_eq!(super::parse_cpu_list("4-2"), None);
+        assert_eq!(super::parse_cpu_list(""), None);
+        assert_eq!(super::parse_cpu_list("abc"), None);
     }
 
     #[test]
