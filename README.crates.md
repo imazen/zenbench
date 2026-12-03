@@ -24,7 +24,7 @@ name = "my_bench"
 harness = false
 
 [dev-dependencies]
-zenbench = "0.1.11"
+zenbench = "0.1.12"
 ```
 
 Create `benches/my_bench.rs`:

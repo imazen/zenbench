@@ -5,10 +5,10 @@ The default `cli` feature includes `pair`, `nice`, the CPU launcher, and offline
 workflow guides. No separate source checkout is needed to read those guides
 after installation.
 
-Install the 0.1.11 CLI with:
+Install the 0.1.12 CLI with:
 
 ```sh
-cargo install zenbench --version 0.1.11 --locked --bin zenbench
+cargo install zenbench --version 0.1.12 --locked --bin zenbench
 zenbench --help
 zenbench guide
 ```
@@ -36,10 +36,11 @@ on supported single-group topology. With unknown topology or multiple processor
 groups, default runs continue with unverified placement. Inspect
 `zenbench cpu-info` before choosing a class.
 
-Linux `nice` requires a working systemd user manager, `nice`, `ionice`, `ps` and
-`systemctl`; it fails rather than dropping its hard memory ceiling. macOS uses
-`nice` and `ps`. Windows supervision uses native Job Objects. No Python runtime
-is required for normal CLI operation.
+Linux `nice` uses a systemd user scope for a hard memory ceiling when available,
+and falls back to `nice`/`ionice` priority-only execution in non-systemd
+containers or root shells unless `--memory-mib` is explicitly requested (in
+which case it fails closed). macOS uses `nice` and `ps`. Windows supervision
+uses native Job Objects. No Python runtime is required for normal CLI operation.
 
 `just install-check` installs into `target/install-check` and exercises the
 installed binary's help and offline guides. The version-control checkout and

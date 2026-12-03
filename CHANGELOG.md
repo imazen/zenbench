@@ -6,11 +6,15 @@
 
 ### QUEUED BREAKING CHANGES
 
+## [0.1.12] - 2026-12-03
+
 ### Changed
 
-- Bump `tokio` requirement to `1.54.1` and `zenutils-apidoc` to `0.1.1`; pass `CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined` in the Linux cross CI job.
+- Trim the default Linux dependency tree from 74 to 53 crates (-28%, zero duplicates on Unix) by replacing `statrs` with a pure safe Rust Student-t quantile (`src/student_t.rs`, SciPy-verified to `< 1e-12` relative error), switching CLI pair regex extraction from `regex` to `regex-lite`, trimming `clap`, `sysinfo`, and `sha2` features, and scoping `process-wrap` `job-object`/`tracing` to Windows.
+- Refresh dependencies across `Cargo.toml`, `Cargo.lock`, and `apidoc/Cargo.lock`: `clap` 4.6.10, `serde_json` 1.0.154, `flate2` 1.1.11, `fs4` 1.1.1, `win32job` 2.1.0, `libc` 0.2.191, `rustix` 1.1.6, `tokio` 1.54.1, `zenutils-apidoc` 0.1.1, optional `charts-rs` 2.5.0 (Rust 1.88+), and optional `wasmtime` / `wasmtime-wasi` 51.0.0 (Rust 1.97+); `sha2` 0.11.0, `sysinfo` 0.36.1, and `process-wrap` 8.2.2 stay pinned to preserve the Rust 1.85 MSRV.
+- Pass `CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined` in the Linux cross CI job and configure Dependabot updates.
 - Exclude non-build repository files (`benchmarks/`, `examples/`, `tools/`, `apidoc/`, and standalone root guides) from published `.crate` tarballs while retaining `README.crates.md` and the three docs.rs guides.
-- Document `## Security and trust model` in `README.md` / `README.crates.md`.
+- Document `## Security and trust model`, crate icon, Viridian spec plate, and ecosystem footer in `README.md` / `README.crates.md`.
 - Fall back gracefully to a private user-scoped temp directory (`0700` on Unix) when `HOME`/`XDG_CACHE_HOME` is unset or read-only (e.g., non-root containers), and allow `zenbench nice` to run without a hard memory ceiling in non-systemd Linux containers/root shells unless `--memory-mib` is explicitly requested.
 
 ### Added
@@ -27,17 +31,14 @@
 
 ### Fixed
 
+- Recover benchmark monitor and coordination mutexes cleanly after a panic/unwind instead of leaving poisoned locks across subsequent runs (`0081c26f`).
 - Catch transient mid-round interlopers and post-final-round interlopers in `ResourceGate`, reuse one background `Monitor` across groups with lazy fallback `SystemMonitor` and minimal cross-platform `sysinfo` refresh specifics (cutting 20-group informative-mode overhead from per-group startup to one shared sampler).
 - Preserve the first captured `process_evidence` payload on a rejected round instead of letting trailing noisy ticks within the same round burn diagnostic cap slots or overwrite it with a truncation marker.
 - Cache own process `start_time` outside `coordination::Reservation`'s `queue.lock` and lengthen `Drop` cleanup timeout so concurrent test threads never time out and leave orphaned admission tickets behind.
-
-- Upgrade Wasmtime and WASI together to 50.0.x. The optional `wasm` feature requires Rust 1.97.
 - Default CPU placement allows measurements on asymmetric or unknown topology when uniform placement cannot be verified. It warns and records `UNVERIFIED_AUTO` in result rows. Explicit class and CPU-set requests and confirmation verdicts still require verification.
-
 - Derive macOS process CPU rates from monotonic cumulative counters tied to PID/start time, preserving foreign-load checks and conservative missing-owner behavior without gate or public API changes (`01ace309`).
-
-- `pair --mode confirm` no longer counts a reaped worker leader's final counter window as foreign CPU. Only windows completing at or after the supervisor's owned exit observation are exit transitions; transitions waive only the whole-host CPU magnitude, and missing lifecycle evidence invalidates (a0145288, 50e2bb9f).
-- On Linux, the resource sampler no longer inherits a narrow measurement pin. On Linux/Windows, when placement is verified `uniform_hardware` or `enforced_uniform` with a real OS boundary (cpuset/job/process mask) and a group/suite/environment pin leaves spare CPUs inside `boundary ∩ coordinator pre-group mask`, the sampler thread is confined to CPUs outside the coordinator/measurement mask before group affinity is entered — never wider than a taskset-narrowed launch mask. It reports its effective mask back through startup; a refused mask joins the worker and aborts the run instead of falling back unpinned. Selection is outside the coordinator mask, not guaranteed dedicated isolation — external pools may already run there. No pin, no spare CPU, or an unverified boundary keeps the pre-group inherited mask (the trace labels the reason). CPU arithmetic, thresholds, and gate behavior are unchanged (bf2982db, f5f490c5, 0673d448, c05557e4).
+- `pair --mode confirm` no longer counts a reaped worker leader's final counter window as foreign CPU. Only windows completing at or after the supervisor's owned exit observation are exit transitions; transitions waive only the whole-host CPU magnitude, and missing lifecycle evidence invalidates (`a0145288`, `50e2bb9f`).
+- On Linux, the resource sampler no longer inherits a narrow measurement pin. On Linux/Windows, when placement is verified `uniform_hardware` or `enforced_uniform` with a real OS boundary (cpuset/job/process mask) and a group/suite/environment pin leaves spare CPUs inside `boundary ∩ coordinator pre-group mask`, the sampler thread is confined to CPUs outside the coordinator/measurement mask before group affinity is entered — never wider than a taskset-narrowed launch mask. It reports its effective mask back through startup; a refused mask joins the worker and aborts the run instead of falling back unpinned. Selection is outside the coordinator mask, not guaranteed dedicated isolation — external pools may already run there. No pin, no spare CPU, or an unverified boundary keeps the pre-group inherited mask (the trace labels the reason). CPU arithmetic, thresholds, and gate behavior are unchanged (`bf2982db`, `f5f490c5`, `0673d448`, `c05557e4`).
 
 ## [0.1.11] - 2026-10-12
 
@@ -190,7 +191,8 @@
 ### Documentation
 - Added multi-process / multi-pass section to README; updated framework comparison table (06babcd).
 
-[Unreleased]: https://github.com/imazen/zenbench/compare/v0.1.11...HEAD
+[Unreleased]: https://github.com/imazen/zenbench/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/imazen/zenbench/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/imazen/zenbench/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/imazen/zenbench/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/imazen/zenbench/compare/v0.1.8...v0.1.9
