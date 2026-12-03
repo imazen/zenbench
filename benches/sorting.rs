@@ -66,7 +66,10 @@ zenbench::main!(|suite| {
                 || Mutex::new(HashMap::<u64, u64>::new()),
                 |b, shared, tid| {
                     b.iter(|| {
-                        shared.lock().unwrap().insert(tid as u64, black_box(42));
+                        shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(tid as u64, black_box(42));
                     })
                 },
             );
@@ -104,7 +107,10 @@ zenbench::main!(|suite| {
                 let start = (tid * 2500) as i64;
                 b.iter(|| {
                     for i in start..start + 2500 {
-                        shared.lock().unwrap().push(black_box(i));
+                        shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(black_box(i));
                     }
                 })
             },

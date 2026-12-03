@@ -198,7 +198,10 @@ impl ResourceGate {
     }
 
     fn with_sync_monitor<R>(&self, f: impl FnOnce(&SystemMonitor) -> R) -> R {
-        let mut guard = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .monitor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let monitor = guard.get_or_insert_with(SystemMonitor::new);
         f(monitor)
     }

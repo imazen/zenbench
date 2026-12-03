@@ -23,7 +23,7 @@ mod imp {
     use std::io::{Read, Write};
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, PoisonError};
     use std::thread;
     use std::time::{Duration, Instant, SystemTime};
 
@@ -211,7 +211,7 @@ mod imp {
         if let Some(inner) = lock.inner.take() {
             // Last reference: release fs4 lock when File drops.
             if let Ok(inner) = Arc::try_unwrap(inner) {
-                let inner = inner.into_inner().unwrap_or_else(|p| p.into_inner());
+                let inner = inner.into_inner().unwrap_or_else(PoisonError::into_inner);
                 let _ = FileExt::unlock(&inner.file);
                 drop(inner.file);
             }
@@ -220,28 +220,27 @@ mod imp {
 
     pub fn update_benchmark(lock: &Lock, benchmark: &str) {
         if let Some(inner_arc) = lock.inner.as_ref() {
-            if let Ok(mut inner) = inner_arc.lock() {
-                inner.info.benchmark = benchmark.to_string();
-                let path = inner.path.clone();
-                let _ = write_holder(&path, &inner.info);
-            }
+            let mut inner = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.info.benchmark = benchmark.to_string();
+            let _ = write_holder(&inner.path, &inner.info);
         }
     }
 
     pub fn update_eta(lock: &Lock, eta: SystemTime) {
         if let Some(inner_arc) = lock.inner.as_ref() {
-            if let Ok(mut inner) = inner_arc.lock() {
-                inner.info.eta = Some(eta);
-                let path = inner.path.clone();
-                let _ = write_holder(&path, &inner.info);
-            }
+            let mut inner = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.info.eta = Some(eta);
+            let _ = write_holder(&inner.path, &inner.info);
         }
     }
 
     pub fn read_info(lock: &Lock) -> Option<HolderInfo> {
-        lock.inner
-            .as_ref()
-            .and_then(|i| i.lock().ok().map(|g| g.info.clone()))
+        lock.inner.as_ref().map(|i| {
+            i.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .info
+                .clone()
+        })
     }
 
     fn heartbeat_loop(inner: Arc<Mutex<LockInner>>, stop: Arc<AtomicBool>, period: Duration) {
@@ -259,11 +258,9 @@ mod imp {
             if stop.load(Ordering::SeqCst) {
                 return;
             }
-            if let Ok(mut g) = inner.lock() {
-                g.info.heartbeat = SystemTime::now();
-                let path = g.path.clone();
-                let _ = write_holder(&path, &g.info);
-            }
+            let mut g = inner.lock().unwrap_or_else(PoisonError::into_inner);
+            g.info.heartbeat = SystemTime::now();
+            let _ = write_holder(&g.path, &g.info);
         }
     }
 

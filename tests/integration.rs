@@ -371,7 +371,10 @@ fn bench_contended_works() {
                 || Mutex::new(HashMap::<u64, u64>::new()),
                 |b, shared, tid| {
                     b.iter(|| {
-                        shared.lock().unwrap().insert(tid as u64, black_box(42));
+                        shared
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(tid as u64, black_box(42));
                     })
                 },
             );
