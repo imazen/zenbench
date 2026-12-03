@@ -8,6 +8,8 @@
 
 - Bump `tokio` requirement to `1.54.1` and `zenutils-apidoc` to `0.1.1`; pass `CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined` in the Linux cross CI job.
 - Exclude non-build repository files (`benchmarks/`, `examples/`, `tools/`, `apidoc/`, and standalone root guides) from published `.crate` tarballs while retaining `README.crates.md` and the three docs.rs guides.
+- Document `## Security and trust model` in `README.md` / `README.crates.md`.
+- Fall back gracefully to a private user-scoped temp directory (`0700` on Unix) when `HOME`/`XDG_CACHE_HOME` is unset or read-only (e.g., non-root containers), and allow `zenbench nice` to run without a hard memory ceiling in non-systemd Linux containers/root shells unless `--memory-mib` is explicitly requested.
 
 ### Added
 
