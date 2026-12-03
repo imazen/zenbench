@@ -7,22 +7,24 @@
 ### Changed
 
 - Bump `tokio` requirement to `1.54.1` and `zenutils-apidoc` to `0.1.1`; pass `CROSS_CONTAINER_OPTS: --security-opt seccomp=unconfined` in the Linux cross CI job.
+- Exclude non-build repository files (`benchmarks/`, `examples/`, `tools/`, `apidoc/`, and standalone root guides) from published `.crate` tarballs while retaining `README.crates.md` and the three docs.rs guides.
 
 ### Added
 
-- Add `GateConfig::informative()` (observe-and-warn with `max_wait = Duration::ZERO`, no blocking on rival benchmarks or busy host) and surface `noisy_rounds`, `unreliable=true`, and `gate=unobserved` across `--format=llm`, markdown, and terminal footers.
+- Add `GateConfig::informative()` (observe-and-warn with `max_wait = Duration::ZERO`, no blocking on rival benchmarks or busy host) and surface inline `noisy_rounds`, `unreliable=true`, and `gate=unobserved` keys in `--format=llm` plus human-readable unreliability warnings in Markdown and terminal footers.
 - Use `--smoke` to exercise a bench target with one iteration and skip measurement setup; `cargo test --all-targets` / `cargo test --benches` now auto-enters smoke mode when invoking `harness = false` bench targets without `--bench` (including `--list` and standard libtest flags) so tests pass on asymmetric CPUs.
 - Register an output witness with `BenchGroup::bench_with_witness` and use
   `--once` to report one-iteration timing and witness JSON.
 - Use `zenbench data pair-fit` for descriptive intercept/slope analysis of a retained numeric case grid.
-- Set `ZENBENCH_GATE_DIAGNOSTICS=1` to retain bounded process evidence for rejected native benchmark rounds.
+- Set `ZENBENCH_GATE_DIAGNOSTICS=1` to retain bounded process evidence (phase, impact, CPU thresholds, PID, start time, sanitized basename, and Linux identity-verified CPU affinity overlap) for rejected native gate observations.
 - Scoped external Confirm (`--accounting-scope` / `--accounting-cgroup`) accounts for reaped descendants on both Linux (cgroup v2, automatically re-execing via `systemd-run --user --scope -p Delegate=yes` when the current cgroup is not yet delegated) and Windows (native Job Object `JobObjectBasicAndIoAccountingInformation` with zero setup). Saved packets record the accounting method (`linux-cgroup-v2-cpu-stat` or `windows-job-object-accounting`).
 - Scoped Confirm discovers the current delegated cgroup without a path, reports rejected admission windows, and uses longer CPU counter windows on small hosts.
 - Add starvation-free FIFO shared/exclusive cooperative admission so `zenbench nice` background builds run concurrently with each other while yielding FIFO to exclusive benchmarks.
 
 ### Fixed
 
-- Catch transient mid-round interlopers and post-final-round interlopers in `ResourceGate`, reuse one background `Monitor` across groups with lazy fallback `SystemMonitor` and minimal cross-platform `sysinfo` refresh specifics (`~0.7 s` flat suite overhead).
+- Catch transient mid-round interlopers and post-final-round interlopers in `ResourceGate`, reuse one background `Monitor` across groups with lazy fallback `SystemMonitor` and minimal cross-platform `sysinfo` refresh specifics (cutting 20-group informative-mode overhead from per-group startup to one shared sampler).
+- Preserve the first captured `process_evidence` payload on a rejected round instead of letting trailing noisy ticks within the same round burn diagnostic cap slots or overwrite it with a truncation marker.
 - Cache own process `start_time` outside `coordination::Reservation`'s `queue.lock` and lengthen `Drop` cleanup timeout so concurrent test threads never time out and leave orphaned admission tickets behind.
 
 - Upgrade Wasmtime and WASI together to 50.0.x. The optional `wasm` feature requires Rust 1.97.

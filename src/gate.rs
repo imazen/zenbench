@@ -170,6 +170,7 @@ pub struct ResourceGate {
     missing_observations: bool,
     diagnostic_windows: usize,
     last_diagnostic_window: Option<u128>,
+    measurement_cpus: Option<Vec<usize>>,
 }
 
 impl ResourceGate {
@@ -188,7 +189,12 @@ impl ResourceGate {
             missing_observations: false,
             diagnostic_windows: 0,
             last_diagnostic_window: None,
+            measurement_cpus: None,
         }
+    }
+
+    pub(crate) fn set_measurement_cpus(&mut self, cpus: Option<Vec<usize>>) {
+        self.measurement_cpus = cpus.filter(|c| !c.is_empty());
     }
 
     fn with_sync_monitor<R>(&self, f: impl FnOnce(&SystemMonitor) -> R) -> R {
@@ -311,7 +317,8 @@ impl ResourceGate {
         let start = Instant::now();
         let mut last_status = Instant::now() - Duration::from_secs(10); // force first update
         loop {
-            let state = self.with_sync_monitor(SystemMonitor::snapshot);
+            let (state, evidence) =
+                self.with_sync_monitor(SystemMonitor::snapshot_with_process_evidence);
             match self.check_state(&state) {
                 None => {
                     crate::report::clear_status();
@@ -319,6 +326,16 @@ impl ResourceGate {
                 }
                 Some(reason) => {
                     if start.elapsed() >= effective_max {
+                        self.last_observation = Some(format!(
+                            "admission_blocked: reason={reason:?} state={state:?}"
+                        ));
+                        if let Some(evidence) = evidence {
+                            self.retain_process_evidence(
+                                "admission_blocked",
+                                "admission_blocked",
+                                &evidence,
+                            );
+                        }
                         crate::report::clear_status();
                         return false;
                     }
@@ -487,7 +504,7 @@ impl ResourceGate {
         self.last_observation = Some(format!("reason={reason:?} state={state:?}"));
         if !clean {
             if let Some(evidence) = evidence {
-                self.retain_process_evidence(&evidence);
+                self.retain_process_evidence("round_start", "round_invalidated", &evidence);
             }
         }
         if std::env::var_os("ZENBENCH_GATE_TRACE").is_some() {
@@ -499,7 +516,12 @@ impl ResourceGate {
         Some(clean)
     }
 
-    fn retain_process_evidence(&mut self, evidence: &crate::platform::ProcessEvidence) {
+    fn retain_process_evidence(
+        &mut self,
+        phase: &str,
+        impact: &str,
+        evidence: &crate::platform::ProcessEvidence,
+    ) {
         use std::fmt::Write;
         let record = self.last_observation.as_mut().expect("sample observation");
         let window = evidence.observed_unix_ns;
@@ -511,10 +533,13 @@ impl ResourceGate {
             self.last_diagnostic_window = Some(window);
             self.diagnostic_windows += 1;
             let evidence = serde_json::json!({
-                "window": evidence,
-                "max_host_cpu_fraction":self.config.max_cpu_load,
-                "max_heavy_processes":self.config.max_heavy_processes,
-                "heavy_process_cpu_percent":crate::platform::HEAVY_PROCESS_CPU_PERCENT,
+                "phase": phase,
+                "impact": impact,
+                "measurement_cpus": self.measurement_cpus,
+                "window": evidence.to_json(self.measurement_cpus.as_deref()),
+                "max_host_cpu_fraction": self.config.max_cpu_load,
+                "max_heavy_processes": self.config.max_heavy_processes,
+                "heavy_process_cpu_percent": crate::platform::HEAVY_PROCESS_CPU_PERCENT,
             });
             let _ = write!(record, " process_evidence={evidence}");
         }
@@ -529,18 +554,24 @@ impl ResourceGate {
         for obs in observations {
             self.last_observation_seq = Some(obs.seq);
             if let Some(reason) = self.check_state(&obs.state) {
-                let age_ns = obs.observed_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                let text = format!("{phase}: reason={reason:?} state={:?}", obs.state);
                 if std::env::var_os("ZENBENCH_GATE_TRACE").is_some() {
                     eprintln!(
                         "[zenbench gate] {phase} clean=false reason={reason:?} state={:?}",
                         obs.state
                     );
                 }
+                // Preserve the first rejected observation and its process evidence on this
+                // round rather than burning cap slots or overwriting it with a later
+                // truncation marker when multiple noisy ticks span one round.
+                if sample.gate_clean == Some(false) && sample.gate_observation.is_some() {
+                    continue;
+                }
+                let age_ns = obs.observed_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let text = format!("{phase}: reason={reason:?} state={:?}", obs.state);
                 self.observation_age_ns = Some(age_ns);
                 self.last_observation = Some(text);
                 if let Some(evidence) = &obs.processes {
-                    self.retain_process_evidence(evidence);
+                    self.retain_process_evidence(phase, "round_invalidated", evidence);
                 }
                 if sample.gate_clean != Some(false) {
                     self.total_waits += 1;
@@ -565,7 +596,7 @@ impl ResourceGate {
             None => return,
         };
         if !observations.is_empty() {
-            self.apply_follow_up_observations("mid", &observations, sample);
+            self.apply_follow_up_observations("mid_round", &observations, sample);
         }
     }
 
@@ -605,7 +636,7 @@ impl ResourceGate {
         };
         self.total_wait_time += wait_elapsed;
         if !observations.is_empty() {
-            self.apply_follow_up_observations("post", &observations, sample);
+            self.apply_follow_up_observations("post_group", &observations, sample);
         }
         if arrived.is_none() {
             self.missing_observations = true;
@@ -952,22 +983,49 @@ mod tests {
     #[test]
     fn process_evidence_is_capped_and_duplicate_windows_use_references() {
         let mut gate = ResourceGate::new(GateConfig::strict());
-        let mut sample = crate::platform::ProcessEvidence::capture(
+        gate.set_measurement_cpus(Some(vec![0, 1]));
+        let mut sample = crate::platform::ProcessEvidence::capture_with_affinity(
             Duration::from_millis(200),
-            [(123, 42, std::ffi::OsStr::new("foreign"), 45.0)].into_iter(),
+            [
+                (
+                    123,
+                    42,
+                    std::ffi::OsStr::new("overlap"),
+                    45.0,
+                    Some(vec![1, 2]),
+                ),
+                (
+                    124,
+                    43,
+                    std::ffi::OsStr::new("disjoint"),
+                    25.0,
+                    Some(vec![4, 5]),
+                ),
+                (125, 44, std::ffi::OsStr::new("unknown_mask"), 15.0, None),
+            ]
+            .into_iter(),
         );
         sample.observed_unix_ns = 1;
         gate.last_observation = Some(String::new());
-        gate.retain_process_evidence(&sample);
+        gate.retain_process_evidence("round_start", "round_invalidated", &sample);
         let observed = gate.last_observation.take().unwrap();
         let payload: serde_json::Value =
             serde_json::from_str(observed.trim().strip_prefix("process_evidence=").unwrap())
                 .unwrap();
+        assert_eq!(payload["phase"], "round_start");
+        assert_eq!(payload["impact"], "round_invalidated");
+        assert_eq!(payload["measurement_cpus"], serde_json::json!([0, 1]));
         assert_eq!(payload["window"]["processes"][0]["pid"], 123);
         assert_eq!(payload["window"]["processes"][0]["cpu_percent"], 45.0);
+        assert_eq!(payload["window"]["processes"][0]["affinity_overlap"], true);
+        assert_eq!(payload["window"]["processes"][1]["affinity_overlap"], false);
+        assert_eq!(
+            payload["window"]["processes"][2]["affinity_overlap"],
+            serde_json::Value::Null
+        );
         assert_eq!(payload["heavy_process_cpu_percent"], 10.0);
         gate.last_observation = Some(String::new());
-        gate.retain_process_evidence(&sample);
+        gate.retain_process_evidence("round_start", "round_invalidated", &sample);
         assert_eq!(
             gate.last_observation.as_deref(),
             Some(" process_window_ref=1")
@@ -975,13 +1033,54 @@ mod tests {
         for index in 2..=17 {
             sample.observed_unix_ns = index;
             gate.last_observation = Some(String::new());
-            gate.retain_process_evidence(&sample);
+            gate.retain_process_evidence("round_start", "round_invalidated", &sample);
         }
         assert_eq!(gate.diagnostic_windows, 16);
         assert_eq!(
             gate.last_observation.as_deref(),
             Some(" process_windows_truncated=true")
         );
+    }
+
+    #[test]
+    fn follow_up_ticks_preserve_first_round_evidence_without_burning_cap() {
+        let mut cfg = GateConfig::strict();
+        cfg.max_wait_count = 0;
+        let mut gate = ResourceGate::with_synthetic_background(cfg, synthetic_state(0.01, 0));
+
+        let mut round = crate::results::RoundSample {
+            gate_clean: gate.check_and_record_status(),
+            gate_observation_age_ns: gate.observation_age_ns(),
+            gate_observation: gate.last_observation(),
+            ..Default::default()
+        };
+        assert_eq!(round.gate_clean, Some(true));
+
+        let bg = gate.background.as_ref().unwrap();
+        for idx in 1u128..=20 {
+            let mut ev = crate::platform::ProcessEvidence::capture(
+                Duration::from_millis(200),
+                [(1000 + idx as u32, 55, std::ffi::OsStr::new("hog"), 80.0)].into_iter(),
+            );
+            ev.observed_unix_ns = idx;
+            bg.push_synthetic_with_evidence(
+                Instant::now(),
+                synthetic_state(0.75, 1),
+                Some(Arc::new(ev)),
+            );
+        }
+        gate.check_round_mid(&mut round);
+        assert_eq!(round.gate_clean, Some(false));
+        assert_eq!(
+            gate.diagnostic_windows, 1,
+            "redundant ticks within one round must not burn multiple diagnostic window cap slots"
+        );
+        let obs = round.gate_observation.as_deref().unwrap();
+        assert!(
+            obs.contains("process_evidence=") && obs.contains("\"pid\":1001"),
+            "first captured offender payload must survive trailing noisy ticks: {obs}"
+        );
+        assert!(!obs.contains("process_windows_truncated=true"));
     }
 
     fn synthetic_state(cpu_load: f64, heavy_process_count: usize) -> SystemState {
@@ -1020,7 +1119,7 @@ mod tests {
             sample
                 .gate_observation
                 .as_deref()
-                .is_some_and(|s| s.starts_with("mid:"))
+                .is_some_and(|s| s.starts_with("mid_round:"))
         );
         assert_eq!(gate.total_waits(), 1);
         assert!(gate.is_unreliable());
@@ -1057,7 +1156,7 @@ mod tests {
             sample
                 .gate_observation
                 .as_deref()
-                .is_some_and(|s| s.starts_with("post:"))
+                .is_some_and(|s| s.starts_with("post_group:"))
         );
         assert_eq!(gate.total_waits(), 1);
         assert!(gate.is_unreliable());

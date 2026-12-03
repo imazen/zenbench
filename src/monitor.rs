@@ -181,9 +181,19 @@ impl Monitor {
 
     #[cfg(test)]
     pub(crate) fn push_synthetic(&self, observed_at: Instant, snapshot: SystemState) -> u64 {
+        self.push_synthetic_with_evidence(observed_at, snapshot, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_synthetic_with_evidence(
+        &self,
+        observed_at: Instant,
+        snapshot: SystemState,
+        processes: Option<Arc<ProcessEvidence>>,
+    ) -> u64 {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap();
-        let seq = guard.push(observed_at, snapshot, None);
+        let seq = guard.push(observed_at, snapshot, processes);
         cvar.notify_all();
         seq
     }

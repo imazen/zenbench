@@ -168,13 +168,19 @@ RSS covers the Docker client and Python replay; payloads had a separate 2 GiB ca
 ### Retain rejected resource observations
 
 Set `ZENBENCH_GATE_DIAGNOSTICS=1` before a native run to attach process
-diagnostics to rejected round observations in the saved result. Each process
-retains at most 16 distinct rejected sampler windows. Each window lists up to
-eight foreign process leaders in descending measured CPU use. Subsequent
-rounds using the same window carry a reference, and overflow is marked.
-Records contain the sample time, interval, CPU thresholds, PID, OS-reported
-start time in seconds, and a sanitized process basename. They omit command
-arguments, environment and paths. Reused PIDs are never looked up after a
-window is sampled. Second-resolution start times can be ambiguous when a PID
-is recycled within the same second. Resource admission uses the same checks
-with diagnostics disabled or enabled.
+diagnostics to rejected gate observations in the saved result. Each comparison
+group's gate retains at most 16 distinct rejected sampler windows. Each window
+lists up to eight foreign process leaders in descending measured CPU use.
+Subsequent rounds using the same window carry a reference, and overflow is
+marked without overwriting an already-captured round observation. Records
+contain the phase (`round_start`, `mid_round`, `post_group`, or
+`admission_blocked`), impact (`round_invalidated` or `admission_blocked`),
+sample time, interval, CPU thresholds, PID, OS-reported start time in seconds,
+a sanitized process basename, and (where the OS exposes an identity-verified
+affinity mask alongside the group's measurement mask) the offender's allowed
+CPUs and whether they overlap the measured CPU set (`affinity_overlap`, or
+`null` when unavailable). They omit command arguments, environment and paths.
+Reused PIDs are never looked up after a window is sampled; Linux affinity reads
+verify the captured start time before attaching `cpus_allowed`. Second-resolution
+start times can still be ambiguous if a PID is recycled within the same second.
+Resource admission uses the same checks with diagnostics disabled or enabled.

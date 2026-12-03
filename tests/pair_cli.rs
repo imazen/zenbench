@@ -21,10 +21,18 @@ fn pair_child_fixture() {
     if let Ok(ms) = std::env::var("PAIR_LINGER_MS") {
         std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap()));
     }
-    let values = if kind == "candidate" {
-        [8.0, 12.0]
+    let values: Vec<f64> = if let Ok(raw) = std::env::var("PAIR_AXIS_VAL") {
+        match raw.as_str() {
+            "1" => vec![12.0, 12.0],
+            "2" => vec![19.0, 19.0],
+            "4" => vec![31.0, 31.0],
+            "8" => vec![59.0, 59.0],
+            other => panic!("unexpected PAIR_AXIS_VAL={other}"),
+        }
+    } else if kind == "candidate" {
+        vec![8.0, 12.0]
     } else {
-        [10.0, 14.0]
+        vec![10.0, 14.0]
     };
     if kind == "malformed" {
         println!("TIME bad");
@@ -513,4 +521,176 @@ fn confirmation_windows_carry_the_owned_exit_lifecycle() {
             .unwrap()
             .contains(&json!("unverified CPU placement"))
     );
+}
+
+#[test]
+fn pair_fit_cli_matches_noncollinear_oracle_and_refuses_tampered_packets() {
+    use flate2::Compression;
+    use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
+    use std::io::{Read, Write};
+
+    let root = root();
+    let exe = std::env::current_exe().unwrap();
+    let (program, args) = if let Some(runner) = std::env::var_os("ZENBENCH_AFFINITY_TEST_RUNNER") {
+        (
+            PathBuf::from(runner),
+            vec![
+                exe.to_string_lossy().into_owned(),
+                "--exact".into(),
+                "pair_child_fixture".into(),
+                "--nocapture".into(),
+            ],
+        )
+    } else {
+        (
+            exe,
+            vec![
+                "--exact".into(),
+                "pair_child_fixture".into(),
+                "--nocapture".into(),
+            ],
+        )
+    };
+    let mut cases = Vec::new();
+    // Exact rational non-collinear oracle: x = [1, 2, 4, 8], y = [12, 19, 31, 59]
+    // -> slope = 769/115, intercept = 119/23.
+    for (id, x) in [("s1", "1"), ("s2", "2"), ("s4", "4"), ("s8", "8")] {
+        let input = root.join(format!("{id}.bin"));
+        std::fs::write(&input, format!("payload-{id}")).unwrap();
+        cases.push(json!({
+            "id": id,
+            "inputs": {"payload": input},
+            "fields": {"pixels": x}
+        }));
+    }
+    let arm = |id: &str| {
+        json!({
+            "id": id,
+            "program": program,
+            "args": args,
+            "env": {"PAIR_KIND": "base", "PAIR_AXIS_VAL": "${pixels}", "PAIR_OUTPUT": "${output}", "PAIR_REMOVE": null},
+            "revision": "oracle-fixture",
+            "timeout_seconds": 15
+        })
+    };
+    let plan = json!({
+        "schema": 1,
+        "baseline": arm("base"),
+        "candidates": [arm("cand")],
+        "cases": cases,
+        "metric": {"extract": {"kind": "prefix", "prefix": "TIME "}, "unit": "ns", "expected": 2},
+        "check": {"kind": "files", "paths": ["result.bin"]},
+        "warmup": "non-collinear OLS oracle fixture",
+        "blocks": 2,
+        "aa": false,
+        "deadline_seconds": 60,
+        "seed": 7
+    });
+    let plan_path = root.join("fit-plan.json");
+    std::fs::write(&plan_path, serde_json::to_vec(&plan).unwrap()).unwrap();
+
+    let run = cli(&root)
+        .args(["pair"])
+        .arg(&plan_path)
+        .args(["--output"])
+        .arg(root.join("grid"))
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{run:?}");
+
+    let packet_path = root.join("grid").join("packet.json.gz");
+    let fit = cli(&root)
+        .args(["data", "pair-fit"])
+        .arg(&packet_path)
+        .args([
+            "--axis",
+            "pixels",
+            "--unit",
+            "pixels",
+            "--vary-input",
+            "payload",
+        ])
+        .output()
+        .unwrap();
+    assert!(fit.status.success(), "{fit:?}");
+    let fit_json: Value = serde_json::from_slice(&fit.stdout).unwrap();
+    assert_eq!(fit_json["kind"], "zenbench_pair_fit");
+    assert_eq!(fit_json["axis"], "pixels");
+    assert_eq!(fit_json["axis_unit"], "pixels");
+    assert_eq!(fit_json["excluded_cases"].as_array().unwrap().len(), 0);
+    let fits = fit_json["fits"].as_array().unwrap();
+    assert_eq!(fits.len(), 2);
+    let expected_slope = 769.0 / 115.0;
+    let expected_intercept = 119.0 / 23.0;
+    for entry in fits {
+        assert!((entry["slope_ns_per_axis_unit"].as_f64().unwrap() - expected_slope).abs() < 1e-12);
+        assert!((entry["intercept_ns"].as_f64().unwrap() - expected_intercept).abs() < 1e-12);
+        let residuals: Vec<f64> = entry["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["residual_ns"].as_f64().unwrap())
+            .collect();
+        assert!(
+            residuals.iter().any(|r| r.abs() > 0.1),
+            "expected non-zero residuals: {residuals:?}"
+        );
+        assert!(residuals.iter().sum::<f64>().abs() < 1e-12);
+    }
+
+    // Tampering with retained identities or settings while keeping the original
+    // fingerprint must be refused before fitting.
+    let mut raw = Vec::new();
+    GzDecoder::new(std::fs::File::open(&packet_path).unwrap())
+        .read_to_end(&mut raw)
+        .unwrap();
+    let original: Value = serde_json::from_slice(&raw).unwrap();
+
+    for (name, mut mutated) in [
+        ("tampered-identity.json.gz", {
+            let mut v = original.clone();
+            let first_key = v["identities"]["files"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                .clone();
+            v["identities"]["files"][first_key] = json!("0000000000000000");
+            v
+        }),
+        ("tampered-setting.json.gz", {
+            let mut v = original.clone();
+            v["plan"]["warmup"] = json!("mutated setting");
+            v
+        }),
+    ] {
+        let out_path = root.join(name);
+        let mut enc = GzEncoder::new(
+            std::fs::File::create(&out_path).unwrap(),
+            Compression::fast(),
+        );
+        enc.write_all(&serde_json::to_vec(&mutated).unwrap())
+            .unwrap();
+        enc.finish().unwrap();
+        let bad = cli(&root)
+            .args(["data", "pair-fit"])
+            .arg(&out_path)
+            .args([
+                "--axis",
+                "pixels",
+                "--unit",
+                "pixels",
+                "--vary-input",
+                "payload",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(2), "{name}: {bad:?}");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(stderr.contains("fingerprint"), "{name}: {stderr}");
+        // Ensure mutated wasn't dropped unused
+        mutated["kind"] = Value::Null;
+    }
 }
