@@ -17,6 +17,8 @@ pub(super) struct ChildObservation<'a> {
     pub process_id: &'a mut Option<u32>,
     pub poll: &'a mut dyn FnMut(u32) -> io::Result<()>,
     pub lifecycle: Option<&'a mut Lifecycle>,
+    #[cfg(windows)]
+    pub job: Option<std::sync::Arc<win32job::Job>>,
 }
 
 /// Owned leader lifecycle bounds from the supervisor's own exit probes.
@@ -89,6 +91,8 @@ pub(super) fn run_observed(
             process_id,
             poll,
             lifecycle: None,
+            #[cfg(windows)]
+            job: None,
         },
     )
 }
@@ -108,7 +112,10 @@ pub(super) fn run_with_observer(
     wrapped.wrap(ProcessGroup::leader());
     #[cfg(windows)]
     let observer = {
-        let job = std::sync::Arc::new(win32job::Job::create().map_err(io::Error::other)?);
+        let job = match observation.job.take() {
+            Some(job) => job,
+            None => std::sync::Arc::new(win32job::Job::create().map_err(io::Error::other)?),
+        };
         // JobObject pre_spawn suspends the process. The observer is attached
         // first during wrap_child, before JobObject resumes the child.
         wrapped.wrap(JobObserver(job.clone())).wrap(JobObject);

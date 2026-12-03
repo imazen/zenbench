@@ -70,7 +70,7 @@ pub use plan::{BenchmarkMode, BenchmarkPlan, ExecutionRecord};
 /// direct use — call via the macros instead.
 #[doc(hidden)]
 pub fn postprocess_result(result: &SuiteResult) {
-    if plan::smoke_requested() {
+    if plan::short_run().is_some() {
         return;
     }
     let args = plan::harness_args();
@@ -564,7 +564,13 @@ pub fn aggregate_results(runs: Vec<SuiteResult>, policy: Aggregation) -> SuiteRe
             .map(|r| r.comparisons[index].completed_rounds)
             .sum();
         cmp.iterations_per_sample = 0;
-        for bench in cmp.benchmarks.iter_mut() {
+        for (bench_index, bench) in cmp.benchmarks.iter_mut().enumerate() {
+            if runs.iter().any(|run| {
+                run.comparisons[index].benchmarks[bench_index].output_witness
+                    != bench.output_witness
+            }) {
+                bench.output_witness = None;
+            }
             let key = (cmp.group_name.clone(), bench.name.clone());
             let samples = match means.get(&key) {
                 Some(s) => s,
@@ -720,6 +726,9 @@ pub fn run_and_save<F: FnOnce(&mut Suite)>(f: F) -> SuiteResult {
 /// Exposed so both `main!` arms can share one implementation.
 #[doc(hidden)]
 pub fn parse_pass_args() -> Option<(usize, Aggregation)> {
+    if plan::short_run().is_some() {
+        return None;
+    }
     let mut found: Option<(usize, Aggregation, &'static str)> = None;
     // Prefix → policy → canonical flag name.
     let flags: &[(&str, Aggregation, &str)] = &[
@@ -763,6 +772,9 @@ pub fn parse_process_args() -> Option<(usize, Aggregation)> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print!("{}", include_str!("bench-help.txt"));
         std::process::exit(0);
+    }
+    if plan::enter_bench_harness(&args) {
+        return None;
     }
     report::startup_guidance();
     plan::validate_harness_args(&args).unwrap_or_else(|e| {

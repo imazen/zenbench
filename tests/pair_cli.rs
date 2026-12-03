@@ -149,8 +149,10 @@ fn scoped_accounting_reports_platform_or_scope_requirements_before_launch() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let expected = if cfg!(target_os = "linux") {
         "accounting path must be a cgroup v2 directory"
+    } else if cfg!(target_os = "windows") {
+        "explicit cgroup paths require Linux"
     } else {
-        "cgroup accounting requires Linux"
+        "scoped descendant CPU accounting requires Linux (cgroup v2) or Windows (Job Object)"
     };
     assert!(stderr.contains(expected), "{stderr}");
     assert!(output.stdout.is_empty());

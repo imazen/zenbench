@@ -76,8 +76,14 @@ enum Commands {
         resume: Option<PathBuf>,
         #[arg(long)]
         dry_run: bool,
-        /// Use the current delegated Linux cgroup v2 for Confirm CPU accounting, or supply its path.
-        #[arg(long, num_args = 0..=1, default_missing_value = "auto", value_name = "PATH")]
+        /// Scope Confirm CPU accounting for short-lived descendants (Linux cgroup v2 or Windows Job Object).
+        #[arg(
+            long,
+            alias = "accounting-scope",
+            num_args = 0..=1,
+            default_missing_value = "auto",
+            value_name = "PATH"
+        )]
         accounting_cgroup: Option<PathBuf>,
         /// Admission wait seconds; default zero reports not-run immediately.
         #[arg(long, default_value_t = 0)]
@@ -560,6 +566,11 @@ fn main() {
             accounting_cgroup,
             wait,
         } => {
+            if let Some(code) =
+                support::pair::maybe_reexec_delegated(&mode, accounting_cgroup.as_deref())
+            {
+                std::process::exit(code);
+            }
             let result = support::pair::run(support::pair::Options {
                 plan: &plan,
                 mode: &mode,

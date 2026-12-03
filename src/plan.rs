@@ -248,18 +248,149 @@ pub(crate) fn harness_args() -> Vec<String> {
     })
 }
 
-pub(crate) fn smoke_requested() -> bool {
-    std::env::args_os().any(|arg| arg == "--smoke")
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static AUTO_SMOKE: AtomicBool = AtomicBool::new(false);
+
+fn is_libtest_valued_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--test-threads" | "--color" | "--skip" | "--shuffle-seed"
+    )
+}
+
+fn is_libtest_flag(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--nocapture"
+            | "--show-output"
+            | "--quiet"
+            | "-q"
+            | "--exact"
+            | "--ignored"
+            | "--include-ignored"
+            | "--list"
+            | "--report-time"
+            | "--ensure-time"
+            | "--shuffle"
+            | "--format=pretty"
+            | "--format=terse"
+            | "--format=junit"
+    ) || arg.starts_with("--test-threads=")
+        || arg.starts_with("--color=")
+        || arg.starts_with("--skip=")
+        || arg.starts_with("--shuffle-seed=")
+}
+
+fn has_cargo_hash_suffix(stem: &str) -> bool {
+    let Some((_, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_cargo_bench_artifact(exe: &std::path::Path) -> bool {
+    let parent_name = exe.parent().and_then(|dir| dir.file_name());
+    let in_build_dir = matches!(parent_name.and_then(|n| n.to_str()), Some("deps" | "out"));
+    if !in_build_dir {
+        return false;
+    }
+    exe.file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(has_cargo_hash_suffix)
+}
+
+/// Detect `cargo test` invoking a `[[bench]]` target (`harness = false`)
+/// without `--bench`.
+///
+/// Cargo runs `cargo bench` with `--bench` and `cargo test --all-targets` /
+/// `cargo test --benches` without `--bench`, executing the compiled binary
+/// from `target/<profile>/deps/<name>-<hash>` (or `.../out/<name>-<hash>`
+/// under Cargo's per-unit build layout) with `CARGO` set. Following
+/// Criterion's convention, bench targets enter smoke mode under `cargo test`
+/// so release gates pass on asymmetric CPUs (e.g. dual-CCD X3D, hybrid P/E)
+/// without weakening `cargo bench` or explicit `--mode=...` invocations.
+pub(crate) fn should_auto_smoke(
+    args: &[String],
+    current_exe: Option<&std::path::Path>,
+    has_cargo_env: bool,
+    is_subprocess: bool,
+) -> bool {
+    if is_subprocess || !has_cargo_env {
+        return false;
+    }
+    if args
+        .iter()
+        .any(|arg| arg == "--bench" || arg == "--smoke" || arg == "--once")
+    {
+        return false;
+    }
+    if !current_exe.is_some_and(is_cargo_bench_artifact) {
+        return false;
+    }
+    let mut expect_value = false;
+    for arg in args {
+        if expect_value {
+            expect_value = false;
+            continue;
+        }
+        if is_libtest_valued_flag(arg) {
+            expect_value = true;
+            continue;
+        }
+        if is_libtest_flag(arg) || !arg.starts_with('-') {
+            continue;
+        }
+        // Any zenbench flag (e.g. `--mode=...`, `--dry-run`) or unknown flag
+        // stays on the normal harness validation path.
+        return false;
+    }
+    !expect_value
+}
+
+pub(crate) fn enter_bench_harness(args: &[String]) -> bool {
+    let auto = should_auto_smoke(
+        args,
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("CARGO").is_some(),
+        std::env::var("ZENBENCH_SUBPROCESS").as_deref() == Ok("1"),
+    );
+    AUTO_SMOKE.store(auto, Ordering::Relaxed);
+    auto
+}
+
+/// A short run, where `Some(true)` requests `--once` JSON observations and
+/// `Some(false)` requests smoke-test execution (`--smoke` or `cargo test` auto-smoke).
+pub(crate) fn short_run() -> Option<bool> {
+    if let Some(once) = std::env::args_os().find_map(|arg| {
+        if arg == "--smoke" {
+            Some(false)
+        } else if arg == "--once" {
+            Some(true)
+        } else {
+            None
+        }
+    }) {
+        return Some(once);
+    }
+    AUTO_SMOKE.load(Ordering::Relaxed).then_some(false)
 }
 
 pub(crate) fn validate_harness_args(args: &[String]) -> Result<(), String> {
     let args = normalize_harness_args(args)?;
-    if args.iter().any(|arg| arg == "--smoke")
-        && args.iter().any(|arg| {
-            !matches!(arg.as_str(), "--smoke" | "--bench") && !arg.starts_with("--group=")
-        })
-    {
-        return Err("--smoke only accepts --group filtering".into());
+    let mut short = args
+        .iter()
+        .filter(|a| matches!(a.as_str(), "--smoke" | "--once"));
+    if let Some(option) = short.next() {
+        if short.next().is_some() {
+            return Err("choose one of --smoke and --once".into());
+        }
+        if args
+            .iter()
+            .any(|arg| arg != option && arg != "--bench" && !arg.starts_with("--group="))
+        {
+            return Err(format!("{option} only accepts --group filtering"));
+        }
     }
     let mut seen = std::collections::HashSet::new();
     for arg in &args {
@@ -269,6 +400,7 @@ pub(crate) fn validate_harness_args(args: &[String]) -> Result<(), String> {
             "--update-on-pass",
             "--dry-run",
             "--smoke",
+            "--once",
         ]
         .contains(&arg.as_str())
         {
@@ -387,5 +519,63 @@ mod tests {
         assert!(plan.validate().is_ok());
         plan.margin_pct = f64::NAN;
         assert!(plan.validate().is_err());
+    }
+
+    #[test]
+    fn auto_smoke_detects_cargo_test_on_bench_targets_only() {
+        let deps_exe = std::path::Path::new("/w/target/debug/deps/sorting-0123456789abcdef");
+        let out_exe = std::path::Path::new(
+            "/w/target/debug/build/zenbench/d59b9a6efc7bf706/out/sorting-d59b9a6efc7bf706",
+        );
+        let example_exe = std::path::Path::new("/w/target/debug/examples/template_bench");
+        let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+
+        // `cargo test --all-targets` / `cargo test --benches` (both Cargo layouts)
+        assert!(should_auto_smoke(&s(&[]), Some(deps_exe), true, false));
+        assert!(should_auto_smoke(&s(&[]), Some(out_exe), true, false));
+        assert!(should_auto_smoke(
+            &s(&["--nocapture", "--test-threads", "4", "--exact", "foo"]),
+            Some(deps_exe),
+            true,
+            false,
+        ));
+        assert!(should_auto_smoke(
+            &s(&["--list"]),
+            Some(out_exe),
+            true,
+            false
+        ));
+
+        // `cargo bench` passes --bench -> never auto-smoke
+        assert!(!should_auto_smoke(
+            &s(&["--bench"]),
+            Some(deps_exe),
+            true,
+            false
+        ));
+        // Explicit --smoke stays on the explicit validation path
+        assert!(!should_auto_smoke(
+            &s(&["--smoke"]),
+            Some(deps_exe),
+            true,
+            false
+        ));
+        // Explicit zenbench flags or unknown flags stay on validation path
+        assert!(!should_auto_smoke(
+            &s(&["--mode=confirm", "--dry-run"]),
+            Some(deps_exe),
+            true,
+            false,
+        ));
+        assert!(!should_auto_smoke(
+            &s(&["--unknown", "1"]),
+            Some(deps_exe),
+            true,
+            false,
+        ));
+        // Examples / binaries / direct runs without CARGO / subprocesses never auto-smoke
+        assert!(!should_auto_smoke(&s(&[]), Some(example_exe), true, false));
+        assert!(!should_auto_smoke(&s(&[]), Some(deps_exe), false, false));
+        assert!(!should_auto_smoke(&s(&[]), Some(deps_exe), true, true));
     }
 }
