@@ -1,5 +1,7 @@
 # Changelog
 
+[![commits since latest release](https://img.shields.io/github/commits-since/imazen/zenbench/latest?style=flat-square)](https://github.com/imazen/zenbench/releases)
+
 ## [Unreleased]
 
 ### QUEUED BREAKING CHANGES
