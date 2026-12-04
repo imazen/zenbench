@@ -509,7 +509,7 @@ windows-arm-msrv-check:
 
 # Compare the supported native API with the published baseline, including heap additions.
 api-compatibility:
-    cargo semver-checks check-release --baseline-version 0.1.10 --default-features --features async,cpu-time,criterion-compat,charts --current-features heap-profiling
+    cargo semver-checks check-release --baseline-version 0.1.11 --default-features --features async,cpu-time,criterion-compat,charts,heap-profiling
 
 # Verify canonical task groups and retained flat command aliases.
 cli-workflows-check:

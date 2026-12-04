@@ -19,7 +19,7 @@
     ),
     deny(unsafe_code)
 )]
-#![doc = include_str!("../README.md")]
+#![doc = include_str!("../README.crates.md")]
 
 #[cfg(feature = "alloc-profiling")]
 mod alloc;
