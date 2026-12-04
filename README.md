@@ -5,6 +5,7 @@
 [![crates.io](https://img.shields.io/crates/v/zenbench?style=flat-square)](https://crates.io/crates/zenbench)
 [![docs.rs](https://img.shields.io/docsrs/zenbench/latest?style=flat-square)](https://docs.rs/zenbench/latest/zenbench/)
 [![MSRV](https://img.shields.io/badge/MSRV-1.85-52525b?style=flat-square)](https://github.com/imazen/zenbench/blob/main/Cargo.toml)
+[![codecov](https://img.shields.io/codecov/c/github/imazen/zenbench/main?style=flat-square)](https://codecov.io/gh/imazen/zenbench)
 [![crates.io dependents](https://img.shields.io/crates/dependents/zenbench?style=flat-square)](https://crates.io/crates/zenbench/reverse_dependencies)
 [![crates.io downloads](https://img.shields.io/crates/d/zenbench?style=flat-square)](https://crates.io/crates/zenbench)
 <!-- crates.io:skip-end -->
@@ -155,17 +156,28 @@ exits. Within-process comparisons alone cannot authorize baseline promotion.
   review saved archives before sharing from multi-user machines.
 
 ## License & Support
+
+Licensed under **MIT OR Apache-2.0**, at your option ([LICENSE-MIT](https://github.com/imazen/zenbench/blob/main/LICENSE-MIT) / [LICENSE-APACHE](https://github.com/imazen/zenbench/blob/main/LICENSE-APACHE)).
+
 **Imazen-Supported:** Tier 1 — Core Production · **API (Semver):** Evolving
+
+**Engineering & QA:** Safe-first Rust (scoped `unsafe` only in opt-in timing/alloc & macOS/Windows-ARM64 topology) · Linux x64/ARM64, macOS ARM64, Windows x64/ARM64, armv7/i686 & wasm32 CI · Codecov (75%) · CodeQL · Semver & public-API checks
 
 Sustainably maintained by [Imazen](https://www.imazen.io). Our business, for the last 15 years, has been entirely focused on providing reliable OSS libraries, tools, and imaging servers to developers. Need our dual-licensed `zen*` codecs or imaging servers in closed-source or SaaS projects? One [All Products Pack](https://www.imazen.io/pricing) commercial-permissive license covers all of them (starting at $1 for qualifying startups/OSS).
 
-MIT OR Apache-2.0
+### Production Supply Chain
+
+Non-dev (`[dependencies]`) graph: **53 crates** on Linux default features (**40** with `--no-default-features`, **0** duplicates on Unix; **100%** permissive licenses, **0** RustSec advisories):
+
+- **Core data & integrity:** `serde` + `serde_json` (results/manifests), `sha2` (RustCrypto hardware-accelerated SHA-256 for content-addressed evidence/bundle integrity), `flate2` (`miniz_oxide` pure-Rust gzip for archived evidence; kept for Rust 1.85 MSRV until `zenflate` MSRV aligns).
+- **OS & hardware inspection:** `sysinfo` (`system` + `component` only), `fs4` (advisory file locks; excluded on `wasm32`), `terminal_size`, `libc` (Unix), `affinity` (Linux/Windows CPU masks), `win32job` (Windows Job Objects), `raw-cpuid` (x86 topology).
+- **Optional CLI (`cli`, default) & extras:** `clap` (trimmed features), `process-wrap` (process-group / Windows Job supervision), `regex-lite` (`#![forbid(unsafe_code)]`), `rustix` (Linux cgroup/clock checks); opt-in `tokio` (`async`), `charts-rs` (`charts`), `wasmtime` + `wasmtime-wasi` (`wasm`), `cpu-time` (`cpu-time`).
 
 ## Part of the Imazen Ecosystem
 
 | | |
 |:--|:--|
-| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] · [ultrahdr] |
+| **Codecs** ¹ | [zenjpeg] · [zenpng] · [zenwebp] · [zengif] · [zenavif] · [zenjxl] · [zenjxl-decoder] · [jxl-encoder] · [zenbitmaps] · [zentiff] |
 | Internals & compression | [rav1d-safe] · [zenavif-parse] · [zenavif-serialize] · [zenav1-svt] · [zenflate] · [zenzstd] · [zenhash] |
 | Processing & color | [zenresize] · [zenquant] · [zenblend] · [zenfilters] · [zensally] · [zentone] · [zenpixels] · [zenpixels-convert] · [linear-srgb] · [garb] · [zenyuv] · [lcms] |
 | Pipeline, metrics & ML | [zenpipe] · [zencodec] · [zencodecs] · [zenlayout] · [zennode] · [zenwasm] · [zensim] · [zensim-regress] · [fast-ssim2] · [butteraugli] · [zenanalyze] · [zenpredict] · [zenpicker] · [zenanalyze-api] · [imazen-26] |
@@ -186,7 +198,6 @@ MIT OR Apache-2.0
 [jxl-encoder]: https://github.com/imazen/jxl-encoder
 [zenbitmaps]: https://github.com/imazen/zenbitmaps
 [zentiff]: https://github.com/imazen/zenextras
-[ultrahdr]: https://github.com/imazen/ultrahdr
 [rav1d-safe]: https://github.com/imazen/rav1d-safe
 [zenavif-parse]: https://github.com/imazen/zenavif
 [zenavif-serialize]: https://github.com/imazen/zenavif
