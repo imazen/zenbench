@@ -346,3 +346,73 @@ fn pair_packets_do_not_silently_export_suite_charts() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("require native suite evidence"));
     }
 }
+
+#[test]
+fn csv_summaries_export_charts_without_becoming_comparison_evidence() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("csv-chart-{}", zenbench::RunId::generate()));
+    std::fs::create_dir_all(&root).unwrap();
+
+    let csv_path = root.join("shootout.csv");
+    std::fs::write(
+        &csv_path,
+        "\
+# zenbench-snapshot-v1 evidence_sha256=deadbeef
+revision,case,engine,mean_ns,mad_ns,rounds,megapixels_s\r
+abc123,p3-photo-rgb8,Rust lcms (default),11400000.0,200000.0,15,726.00\r
+abc123,p3-photo-rgb8,C Little CMS 2.20,55600000.0,400000.0,15,149.00\r
+abc123,lut-photo-rgb8,Rust lcms (default),24800000.0,300000.0,15,334.00\r
+abc123,lut-photo-rgb8,C Little CMS 2.20,69100000.0,500000.0,15,120.00\r
+",
+    )
+    .unwrap();
+
+    let charts_dir = root.join("charts");
+    let output = cli()
+        .args(["data", "read"])
+        .arg(&csv_path)
+        .args(["--group", "p3-photo-rgb8"])
+        .arg("--save-charts")
+        .arg(&charts_dir)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(charts_dir.join("p3-photo-rgb8.svg").exists());
+    assert!(!charts_dir.join("lut-photo-rgb8.svg").exists());
+    let svg = std::fs::read_to_string(charts_dir.join("p3-photo-rgb8.svg")).unwrap();
+    assert!(svg.contains("<svg"));
+    assert!(svg.contains("prefers-color-scheme: dark"));
+    assert!(svg.contains("p3-photo-rgb8"));
+    assert!(svg.contains("Rust lcms (default)"));
+    assert!(svg.contains("Mpx/s"));
+
+    #[cfg(feature = "charts")]
+    {
+        let themed_dir = root.join("themed");
+        let output = cli()
+            .args(["data", "read"])
+            .arg(&csv_path)
+            .args(["--group", "p3-photo-rgb8"])
+            .arg("--publish-charts")
+            .arg(&themed_dir)
+            .args(["--chart-theme", "dark"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let svg = std::fs::read_to_string(themed_dir.join("p3-photo-rgb8.svg")).unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("p3-photo-rgb8"));
+    }
+
+    // CSV summaries must remain rejected by `zenbench data compare`.
+    let output = cli()
+        .args(["data", "compare"])
+        .arg(&csv_path)
+        .arg(&csv_path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+
+    std::fs::remove_dir_all(root).unwrap();
+}

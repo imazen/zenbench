@@ -380,6 +380,23 @@ impl SuiteResult {
         crate::storage::load(path.as_ref())
     }
 
+    /// Parse a descriptive `SuiteResult` from CSV text (`to_csv()`, `to_snapshot()`,
+    /// or a compact summary CSV with `mean_ns`/`median_ns` columns).
+    ///
+    /// CSV summaries omit raw per-round paired distributions and confirmation
+    /// metadata; use the returned result for descriptive reports and charts only.
+    pub fn from_csv(csv: &str) -> std::io::Result<Self> {
+        crate::csv::from_csv(csv)
+    }
+
+    /// Load a descriptive `SuiteResult` from a CSV file for reports and charts.
+    ///
+    /// CSV snapshots are strictly descriptive and cannot authorize confirmation
+    /// or `zenbench data compare` verdicts.
+    pub fn load_csv(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        crate::csv::load_csv(path.as_ref())
+    }
+
     /// Recompute the recorded process analysis without running benchmarks.
     /// The separate versioned artifact references a retained immutable raw packet.
     pub fn save_analysis(&self, path: impl AsRef<Path>) -> std::io::Result<()> {

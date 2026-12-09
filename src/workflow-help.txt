@@ -133,8 +133,9 @@ CHARTS / SLIDES
   zenbench data read attempt.json.gz --save-charts figures
 For fixed light/dark themes and grouped bars, install the CLI with --features charts:
   zenbench data read attempt.json.gz --publish-charts slides --chart-theme light
-Add --vertical for grouped vertical bars. These exports read native suite evidence
-without measuring again. They do not yet plot external pair packets. Mean bars and
-MAD spread are descriptive, not confirmation intervals; retain the result's verdict,
-CPU/workload/build identity and uncertainty alongside any slide.
+Add --vertical for grouped vertical bars and --group NAME to select groups. These
+exports read native suite evidence or CSV summaries without measuring again. They do
+not yet plot external pair packets. Mean bars and MAD spread are descriptive, not
+confirmation intervals; retain the result's verdict, CPU/workload/build identity and
+uncertainty alongside any slide.
 https://imazen.github.io/zenbench/charts/
