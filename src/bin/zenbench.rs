@@ -135,12 +135,15 @@ Example: zenbench nice --jobs 8 -- cargo build --release"
         #[arg(long, default_value = "workflows", value_parser = ["workflows", "simd", "methodology", "pair", "fleet"])]
         topic: String,
     },
-    /// Read saved JSON, gzip JSON, or an evidence reference without running benchmarks.
+    /// Read saved JSON, gzip JSON, an evidence reference, or a CSV summary without running benchmarks.
     Read {
         input: PathBuf,
-        /// HTML reports and chart exports accept native suite evidence only.
+        /// HTML reports and chart exports accept native suite evidence and CSV summaries.
         #[arg(long, default_value = "llm", value_parser = ["llm", "json", "csv", "md", "html"])]
         format: String,
+        /// Filter to specific comparison group name(s) (repeatable).
+        #[arg(long = "group", value_name = "NAME")]
+        groups: Vec<String>,
         /// Export standalone SVGs, one per comparison group, without rerunning.
         #[arg(long, value_name = "DIR")]
         save_charts: Option<PathBuf>,
@@ -742,6 +745,7 @@ fn main() {
         Commands::Read {
             input,
             format,
+            groups,
             save_charts,
             #[cfg(feature = "charts")]
             publish_charts,
@@ -753,10 +757,13 @@ fn main() {
             let wants_charts = save_charts.is_some();
             #[cfg(feature = "charts")]
             let wants_charts = wants_charts || publish_charts.is_some();
-            if support::pair::is_packet(&input) {
+            let is_csv = input
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
+            if !is_csv && support::pair::is_packet(&input) {
                 if wants_charts || format == "html" {
                     eprintln!(
-                        "HTML and SVG exports currently require native suite evidence; pair packets support llm, json, csv and md"
+                        "HTML and SVG exports currently require native suite evidence or CSV summaries; pair packets support llm, json, csv and md"
                     );
                     std::process::exit(2);
                 }
@@ -769,10 +776,35 @@ fn main() {
                 }
                 return;
             }
-            let result = zenbench::SuiteResult::load(input).unwrap_or_else(|e| {
-                eprintln!("cannot read evidence: {e}");
-                std::process::exit(2);
-            });
+            let mut result = if is_csv {
+                zenbench::SuiteResult::load_csv(&input).unwrap_or_else(|e| {
+                    eprintln!("cannot read CSV summary: {e}");
+                    std::process::exit(2);
+                })
+            } else {
+                zenbench::SuiteResult::load(&input).unwrap_or_else(|e| {
+                    eprintln!("cannot read evidence: {e}");
+                    std::process::exit(2);
+                })
+            };
+            if !groups.is_empty() {
+                let available: Vec<String> = result
+                    .comparisons
+                    .iter()
+                    .map(|c| c.group_name.clone())
+                    .collect();
+                result
+                    .comparisons
+                    .retain(|c| groups.iter().any(|g| g == &c.group_name));
+                if result.comparisons.is_empty() {
+                    eprintln!(
+                        "no comparison group matched {:?}; available: {}",
+                        groups,
+                        available.join(", ")
+                    );
+                    std::process::exit(2);
+                }
+            }
             if let Some(dir) = save_charts {
                 result.save_charts(&dir).unwrap_or_else(|e| {
                     eprintln!("cannot export SVG charts to {}: {e}", dir.display());

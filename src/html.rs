@@ -733,8 +733,176 @@ pub(crate) fn render_chart_standalone(comp: &ComparisonResult) -> String {
     if let Some(matrix) = detect_matrix(comp) {
         render_readme_matrix_svg(comp, &matrix)
     } else {
-        render_chart(comp)
+        render_readme_flat_svg(comp)
     }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Standalone dual-theme flat bar chart for README/docs embedding.
+fn render_readme_flat_svg(comp: &ComparisonResult) -> String {
+    if comp.benchmarks.len() < 2 {
+        return String::new();
+    }
+
+    let tp_unit = comp.throughput_unit.as_deref();
+    let has_throughput = comp.throughput.is_some();
+
+    let mut sorted: Vec<&crate::results::BenchmarkResult> = comp.benchmarks.iter().collect();
+    sorted.sort_by(|a, b| a.summary.mean.total_cmp(&b.summary.mean));
+
+    let min_mean = sorted.first().map(|b| b.summary.mean).unwrap_or(1.0);
+    let max_scale = sorted
+        .iter()
+        .map(|b| b.summary.mean + b.summary.mad)
+        .fold(0.0_f64, f64::max)
+        .max(1e-9);
+    let fastest_mean = min_mean;
+
+    let max_label_chars = sorted
+        .iter()
+        .map(|b| b.name.chars().count())
+        .max()
+        .unwrap_or(12)
+        .min(34);
+    let label_w: usize = (max_label_chars * 7 + 28).clamp(160, 270);
+    let chart_w: usize = 360;
+    let value_w: usize = 165;
+    let total_w = label_w + chart_w + value_w + 18;
+
+    let title_h: usize = 46;
+    let bar_h: usize = 26;
+    let gap: usize = 5;
+    let total_h = title_h + sorted.len() * (bar_h + gap) + 12;
+
+    let subtitle = if has_throughput {
+        "throughput (higher is better)"
+    } else {
+        "mean time (lower is better)"
+    };
+
+    let mut svg = format!(
+        "<svg width=\"100%\" viewBox=\"0 0 {total_w} {total_h}\" \
+         xmlns=\"http://www.w3.org/2000/svg\">\n\
+         <style>\n\
+           text {{ font-family: -apple-system, 'Segoe UI', system-ui, sans-serif; }}\n\
+           .bg {{ fill: #ffffff; }}\n\
+           .title {{ font-size: 14px; font-weight: 600; fill: #24292f; }}\n\
+           .subtitle {{ font-size: 11px; fill: #57606a; }}\n\
+           .label {{ font-size: 11.5px; fill: #24292f; }}\n\
+           .bar {{ fill: #0969da; }}\n\
+           .bar-fastest {{ fill: #1a7f37; }}\n\
+           .value {{ font-size: 11px; font-weight: 600; fill: #24292f; }}\n\
+           .mad {{ font-size: 9.5px; fill: #57606a; }}\n\
+           .whisker {{ stroke: #57606a; }}\n\
+           @media (prefers-color-scheme: dark) {{\n\
+             .bg {{ fill: #1a1b26; }}\n\
+             .title {{ fill: #c0caf5; }}\n\
+             .subtitle {{ fill: #737aa2; }}\n\
+             .label {{ fill: #c0caf5; }}\n\
+             .bar {{ fill: #7aa2f7; }}\n\
+             .bar-fastest {{ fill: #9ece6a; }}\n\
+             .value {{ fill: #c0caf5; }}\n\
+             .mad {{ fill: #737aa2; }}\n\
+             .whisker {{ stroke: #737aa2; }}\n\
+           }}\n\
+         </style>\n\
+         <rect class=\"bg\" width=\"100%\" height=\"100%\" rx=\"6\"/>\n\
+         <text x=\"16\" y=\"22\" class=\"title\">{}</text>\n\
+         <text x=\"16\" y=\"37\" class=\"subtitle\">{subtitle}</text>\n",
+        html_escape(&comp.group_name),
+    );
+
+    for (i, bench) in sorted.iter().enumerate() {
+        let y = title_h + i * (bar_h + gap);
+        let mean = bench.summary.mean;
+        let mad = bench.summary.mad;
+        let is_fastest = (mean - fastest_mean).abs() < f64::EPSILON;
+
+        let frac = if has_throughput && min_mean > 0.0 && mean > 0.0 {
+            (min_mean / mean).clamp(0.0, 1.0)
+        } else {
+            (mean / max_scale).clamp(0.0, 1.0)
+        };
+        let bar_w = (frac * chart_w as f64).max(3.0) as usize;
+        let cls = if is_fastest { "bar-fastest" } else { "bar" };
+        let label = html_escape(&truncate_chars(&bench.name, 34));
+        let ty = y + bar_h / 2;
+        let lx = label_w - 10;
+
+        if has_throughput {
+            let tp_str = comp
+                .throughput
+                .as_ref()
+                .map(|tp| tp.format(mean, tp_unit))
+                .unwrap_or_default();
+            let detail = if mad > 0.0 {
+                format!("{} \u{00b1}{}", format_ns(mean), format_ns(mad))
+            } else {
+                format_ns(mean)
+            };
+            let vx = label_w + bar_w + 8;
+            svg.push_str(&format!(
+                "  <text x=\"{lx}\" y=\"{ty}\" text-anchor=\"end\" dominant-baseline=\"middle\" class=\"label\">{label}</text>\n\
+                   <rect class=\"{cls}\" x=\"{label_w}\" y=\"{y}\" width=\"{bar_w}\" height=\"{bar_h}\" rx=\"3\"/>\n\
+                   <text x=\"{vx}\" y=\"{}\" dominant-baseline=\"middle\" class=\"value\">{}</text>\n\
+                   <text x=\"{vx}\" y=\"{}\" dominant-baseline=\"middle\" class=\"mad\">{}</text>\n",
+                ty - 5,
+                html_escape(&tp_str),
+                ty + 7,
+                html_escape(&detail),
+            ));
+        } else {
+            let whisker_w = if mad > 0.0 {
+                ((mad / max_scale) * chart_w as f64)
+                    .min((chart_w.saturating_sub(bar_w)) as f64)
+                    .max(0.0) as usize
+            } else {
+                0
+            };
+            let whisker_end = label_w + bar_w + whisker_w;
+            let vx = whisker_end + 8;
+            svg.push_str(&format!(
+                "  <text x=\"{lx}\" y=\"{ty}\" text-anchor=\"end\" dominant-baseline=\"middle\" class=\"label\">{label}</text>\n\
+                   <rect class=\"{cls}\" x=\"{label_w}\" y=\"{y}\" width=\"{bar_w}\" height=\"{bar_h}\" rx=\"3\"/>\n",
+            ));
+            if whisker_w > 0 {
+                let whisker_top = y + 6;
+                let whisker_bot = y + bar_h - 6;
+                svg.push_str(&format!(
+                    "  <line x1=\"{}\" y1=\"{ty}\" x2=\"{whisker_end}\" y2=\"{ty}\" class=\"whisker\" stroke-width=\"1.5\"/>\n\
+                       <line x1=\"{whisker_end}\" y1=\"{whisker_top}\" x2=\"{whisker_end}\" y2=\"{whisker_bot}\" class=\"whisker\" stroke-width=\"1\"/>\n",
+                    label_w + bar_w,
+                ));
+            }
+            if mad > 0.0 {
+                svg.push_str(&format!(
+                    "  <text x=\"{vx}\" y=\"{}\" dominant-baseline=\"middle\" class=\"value\">{}</text>\n\
+                       <text x=\"{vx}\" y=\"{}\" dominant-baseline=\"middle\" class=\"mad\">\u{00b1}{}</text>\n",
+                    ty - 5,
+                    html_escape(&format_ns(mean)),
+                    ty + 7,
+                    html_escape(&format_ns(mad)),
+                ));
+            } else {
+                svg.push_str(&format!(
+                    "  <text x=\"{vx}\" y=\"{ty}\" dominant-baseline=\"middle\" class=\"value\">{}</text>\n",
+                    html_escape(&format_ns(mean)),
+                ));
+            }
+        }
+    }
+
+    svg.push_str("</svg>\n");
+    svg
 }
 
 /// Standalone dual-theme matrix chart for README embedding.

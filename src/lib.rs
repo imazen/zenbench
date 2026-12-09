@@ -38,6 +38,7 @@ mod ci;
 mod coordination;
 #[cfg(feature = "criterion-compat")]
 pub mod criterion_compat;
+mod csv;
 pub mod daemon;
 mod engine;
 pub mod exclusive;

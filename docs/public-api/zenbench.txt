@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: zenbench.txt 763 lines (supported surface) | zenbench.features.txt 128 added (features: alloc-profiling,async,charts,cli,cpu-time,criterion-compat,daemon,heap-profiling,precise-timing,wasm) | zenbench.internal.txt 34 lines (34 hidden + 0 excluded-feature)
+# files: zenbench.txt 767 lines (supported surface) | zenbench.features.txt 128 added (features: alloc-profiling,async,charts,cli,cpu-time,criterion-compat,daemon,heap-profiling,precise-timing,wasm) | zenbench.internal.txt 34 lines (34 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -15,7 +15,7 @@
 #   pub consts/statics                          2
 #   pub macros                                  1
 #   free functions                             45
-#   inherent methods                          205
+#   inherent methods                          209
 #   struct fields                             339
 #   enum variants                              47
 #   trait roster entries (type × trait)       223
@@ -23,7 +23,7 @@
 #   auto-trait exceptions                       8
 #
 # per-module pub lines:
-#   (root)                          393
+#   (root)                          397
 #   baseline                         30
 #   calibration                       5
 #   daemon                           30
@@ -33,7 +33,7 @@
 #   prelude                          86
 #   quickchart                       30
 
-## items (702 lines)
+## items (706 lines)
 
 pub mod zenbench
 pub mod baseline
@@ -378,8 +378,10 @@ pub prelude::SuiteResult::total_time: core::time::Duration
 pub prelude::SuiteResult::unreliable: bool
 pub fn SuiteResult::check_cpu_compatibility(&self, &Self) -> core::result::Result<(), alloc::string::String>
 pub fn SuiteResult::confirmation_issues(&self) -> alloc::vec::Vec<alloc::string::String>
+pub fn SuiteResult::from_csv(&str) -> std::io::error::Result<Self>
 pub fn SuiteResult::group_by_tag(&self, &str) -> alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<(&str, &BenchmarkResult)>>
 pub fn SuiteResult::load(impl core::convert::AsRef<std::path::Path>) -> std::io::error::Result<Self>
+pub fn SuiteResult::load_csv(impl core::convert::AsRef<std::path::Path>) -> std::io::error::Result<Self>
 pub fn SuiteResult::print_report(&self)
 pub fn SuiteResult::process_report(&self) -> alloc::string::String
 pub fn SuiteResult::save(&self, impl core::convert::AsRef<std::path::Path>) -> std::io::error::Result<()>
@@ -694,8 +696,10 @@ pub SuiteResult::total_time: core::time::Duration
 pub SuiteResult::unreliable: bool
 pub fn SuiteResult::check_cpu_compatibility(&self, &Self) -> core::result::Result<(), alloc::string::String>
 pub fn SuiteResult::confirmation_issues(&self) -> alloc::vec::Vec<alloc::string::String>
+pub fn SuiteResult::from_csv(&str) -> std::io::error::Result<Self>
 pub fn SuiteResult::group_by_tag(&self, &str) -> alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<(&str, &BenchmarkResult)>>
 pub fn SuiteResult::load(impl core::convert::AsRef<std::path::Path>) -> std::io::error::Result<Self>
+pub fn SuiteResult::load_csv(impl core::convert::AsRef<std::path::Path>) -> std::io::error::Result<Self>
 pub fn SuiteResult::print_report(&self)
 pub fn SuiteResult::process_report(&self) -> alloc::string::String
 pub fn SuiteResult::save(&self, impl core::convert::AsRef<std::path::Path>) -> std::io::error::Result<()>
