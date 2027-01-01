@@ -689,6 +689,145 @@ fn foreign_activity(
     (foreign, heavy)
 }
 
+impl Default for SystemMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Hardware fingerprint for testbed identification.
+///
+/// Stored in `SuiteResult` so baseline comparisons can detect when
+/// the hardware has changed between runs.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[non_exhaustive]
+pub struct Testbed {
+    /// CPU model string (e.g., "AMD EPYC 7763 64-Core Processor").
+    pub cpu_model: String,
+    /// Target architecture (e.g., "x86_64", "aarch64").
+    pub arch: String,
+    /// Operating system (e.g., "linux", "windows", "macos").
+    pub os: String,
+    /// Logical (hyperthreaded) core count.
+    pub logical_cores: usize,
+    /// Physical core count.
+    pub physical_cores: usize,
+}
+
+impl std::fmt::Display for Testbed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ({}/{} cores, {}/{})",
+            self.cpu_model, self.physical_cores, self.logical_cores, self.arch, self.os,
+        )
+    }
+}
+
+/// Detect the current hardware testbed.
+pub fn detect_testbed() -> Testbed {
+    let sys = System::new_all();
+    let cpu_model = sys
+        .cpus()
+        .first()
+        .map(|c| c.brand().trim().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let logical_cores = sys.cpus().len().max(1);
+    let physical_cores = sysinfo::System::physical_core_count().unwrap_or(logical_cores);
+
+    Testbed {
+        cpu_model,
+        arch: std::env::consts::ARCH.to_string(),
+        os: std::env::consts::OS.to_string(),
+        logical_cores,
+        physical_cores,
+    }
+}
+
+/// Detect if we're running in a CI environment.
+/// Measure the timer resolution by finding the minimum non-zero delta
+/// between consecutive `Instant::now()` calls.
+///
+/// Returns the resolution in nanoseconds. Typical values:
+/// - Linux TSC: ~25ns
+/// - macOS: ~40ns
+/// - Windows QPC: ~300ns
+pub fn timer_resolution_ns() -> u64 {
+    let mut min_delta = u64::MAX;
+    for _ in 0..1000 {
+        let a = std::time::Instant::now();
+        let b = std::time::Instant::now();
+        let delta = b.duration_since(a).as_nanos() as u64;
+        if delta > 0 && delta < min_delta {
+            min_delta = delta;
+        }
+    }
+    // Fallback: if all deltas were 0 (very fast timer), assume 1ns
+    if min_delta == u64::MAX { 1 } else { min_delta }
+}
+
+pub fn detect_ci() -> Option<&'static str> {
+    if std::env::var("GITHUB_ACTIONS").is_ok() {
+        return Some("github-actions");
+    }
+    if std::env::var("GITLAB_CI").is_ok() {
+        return Some("gitlab-ci");
+    }
+    if std::env::var("CIRCLECI").is_ok() {
+        return Some("circleci");
+    }
+    if std::env::var("TRAVIS").is_ok() {
+        return Some("travis-ci");
+    }
+    if std::env::var("JENKINS_URL").is_ok() {
+        return Some("jenkins");
+    }
+    if std::env::var("BUILDKITE").is_ok() {
+        return Some("buildkite");
+    }
+    if std::env::var("AZURE_PIPELINES").is_ok() || std::env::var("TF_BUILD").is_ok() {
+        return Some("azure-pipelines");
+    }
+    if std::env::var("CI").is_ok() {
+        return Some("unknown-ci");
+    }
+    None
+}
+
+/// Get the current git commit hash, if available.
+pub fn git_commit_hash() -> Option<String> {
+    std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                String::from_utf8(o.stdout)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            } else {
+                None
+            }
+        })
+}
+
+/// Get the current git commit short hash.
+pub fn git_short_hash() -> Option<String> {
+    std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .and_then(|o| {
+            if o.status.success() {
+                String::from_utf8(o.stdout)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+            } else {
+                None
+            }
+        })
+}
+
 #[cfg(test)]
 mod owner_tests {
     use super::foreign_activity;
@@ -846,143 +985,4 @@ mod owner_tests {
             (0.05, 2)
         );
     }
-}
-
-impl Default for SystemMonitor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Hardware fingerprint for testbed identification.
-///
-/// Stored in `SuiteResult` so baseline comparisons can detect when
-/// the hardware has changed between runs.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-#[non_exhaustive]
-pub struct Testbed {
-    /// CPU model string (e.g., "AMD EPYC 7763 64-Core Processor").
-    pub cpu_model: String,
-    /// Target architecture (e.g., "x86_64", "aarch64").
-    pub arch: String,
-    /// Operating system (e.g., "linux", "windows", "macos").
-    pub os: String,
-    /// Logical (hyperthreaded) core count.
-    pub logical_cores: usize,
-    /// Physical core count.
-    pub physical_cores: usize,
-}
-
-impl std::fmt::Display for Testbed {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} ({}/{} cores, {}/{})",
-            self.cpu_model, self.physical_cores, self.logical_cores, self.arch, self.os,
-        )
-    }
-}
-
-/// Detect the current hardware testbed.
-pub fn detect_testbed() -> Testbed {
-    let sys = System::new_all();
-    let cpu_model = sys
-        .cpus()
-        .first()
-        .map(|c| c.brand().trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    let logical_cores = sys.cpus().len().max(1);
-    let physical_cores = sysinfo::System::physical_core_count().unwrap_or(logical_cores);
-
-    Testbed {
-        cpu_model,
-        arch: std::env::consts::ARCH.to_string(),
-        os: std::env::consts::OS.to_string(),
-        logical_cores,
-        physical_cores,
-    }
-}
-
-/// Detect if we're running in a CI environment.
-/// Measure the timer resolution by finding the minimum non-zero delta
-/// between consecutive `Instant::now()` calls.
-///
-/// Returns the resolution in nanoseconds. Typical values:
-/// - Linux TSC: ~25ns
-/// - macOS: ~40ns
-/// - Windows QPC: ~300ns
-pub fn timer_resolution_ns() -> u64 {
-    let mut min_delta = u64::MAX;
-    for _ in 0..1000 {
-        let a = std::time::Instant::now();
-        let b = std::time::Instant::now();
-        let delta = b.duration_since(a).as_nanos() as u64;
-        if delta > 0 && delta < min_delta {
-            min_delta = delta;
-        }
-    }
-    // Fallback: if all deltas were 0 (very fast timer), assume 1ns
-    if min_delta == u64::MAX { 1 } else { min_delta }
-}
-
-pub fn detect_ci() -> Option<&'static str> {
-    if std::env::var("GITHUB_ACTIONS").is_ok() {
-        return Some("github-actions");
-    }
-    if std::env::var("GITLAB_CI").is_ok() {
-        return Some("gitlab-ci");
-    }
-    if std::env::var("CIRCLECI").is_ok() {
-        return Some("circleci");
-    }
-    if std::env::var("TRAVIS").is_ok() {
-        return Some("travis-ci");
-    }
-    if std::env::var("JENKINS_URL").is_ok() {
-        return Some("jenkins");
-    }
-    if std::env::var("BUILDKITE").is_ok() {
-        return Some("buildkite");
-    }
-    if std::env::var("AZURE_PIPELINES").is_ok() || std::env::var("TF_BUILD").is_ok() {
-        return Some("azure-pipelines");
-    }
-    if std::env::var("CI").is_ok() {
-        return Some("unknown-ci");
-    }
-    None
-}
-
-/// Get the current git commit hash, if available.
-pub fn git_commit_hash() -> Option<String> {
-    std::process::Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            } else {
-                None
-            }
-        })
-}
-
-/// Get the current git commit short hash.
-pub fn git_short_hash() -> Option<String> {
-    std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
-        .output()
-        .ok()
-        .and_then(|o| {
-            if o.status.success() {
-                String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.trim().to_string())
-            } else {
-                None
-            }
-        })
 }
